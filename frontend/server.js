@@ -12,15 +12,79 @@
 //   PORT           (Render が自動設定。ローカルは 3000)
 //   AUTH_REALM     (WWW-Authenticate realm 文字列)
 //   SKIP_AUTH_PATHS(カンマ区切り。ヘルスチェック等を除外したい場合のみ)
+//   LOGIN_MAX_FAILURES (入口のログインを同じ接続元から何回続けて間違えたらロックするか。既定 5)
+//   LOGIN_LOCK_MINUTES (ロックの長さ。数える範囲も同じ長さ。既定 15)
 
 import express from 'express';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// 本当の接続元（オーナーの判断 2026-12-03：接続元ごとに5回でロック）。
+// Render の手前の Cloudflare が CF-Connecting-IP に入れる。送り手が自分で付けた場合は Cloudflare が断る。
+// X-Forwarded-For の最後（req.ip）は Render・Cloudflare の手前の住所で、通信のたびに変わるので数えられない。
+// CF-Connecting-IP が無いとき（手元で動かすときなど）だけ req.ip を使う。
+function clientIp(req) {
+    const fromCloudflare = req.headers['cf-connecting-ip'];
+    if (typeof fromCloudflare === 'string' && net.isIP(fromCloudflare.trim())) {
+        return fromCloudflare.trim();
+    }
+    return req.ip || '';
+}
+
+function positiveNumber(raw, fallback) {
+    const value = Number(raw);
+    return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+// 同じ接続元からの失敗を数え、続けて maxFailures 回間違えたら lockMs のあいだ入れなくする。
+// 数えるのは lockMs より新しい失敗だけ（院の回線で何週間かかけて合計5回、でロックしない）。
+// サーバーの中だけで持つ（作り直したり再起動したりすると消える＝院がロックされたときの逃げ道にもなる）。
+function createLoginLock({ maxFailures, lockMs, now }) {
+    const byClient = new Map();
+
+    function tidy(time) {
+        if (byClient.size < 5000) return;
+        for (const [key, entry] of byClient) {
+            if (entry.lockedUntil <= time && entry.failures.every((t) => time - t >= lockMs)) byClient.delete(key);
+        }
+    }
+
+    return {
+        lockedFor(key) {
+            const entry = byClient.get(key);
+            const time = now();
+            if (!entry || entry.lockedUntil <= time) return 0;
+            return entry.lockedUntil - time;
+        },
+        fail(key) {
+            const time = now();
+            tidy(time);
+            const entry = byClient.get(key) || { failures: [], lockedUntil: 0 };
+            entry.failures = entry.failures.filter((t) => time - t < lockMs);
+            entry.failures.push(time);
+            if (entry.failures.length >= maxFailures) {
+                entry.failures = [];
+                entry.lockedUntil = time + lockMs;
+            }
+            byClient.set(key, entry);
+            return entry.lockedUntil > time ? entry.lockedUntil - time : 0;
+        },
+        clear(key) {
+            byClient.delete(key);
+        },
+    };
+}
+
+function shortHash(text) {
+    return crypto.createHash('sha256').update(text).digest('hex').slice(0, 10);
+}
 
 // 定数時間比較（タイミング攻撃対策）
 function safeEqual(a, b) {
@@ -33,7 +97,7 @@ function safeEqual(a, b) {
     return result === 0;
 }
 
-function createBasicAuth({ expectedUser, expectedPass, realm, skipAuthPaths }) {
+function createBasicAuth({ expectedUser, expectedPass, realm, skipAuthPaths, lock }) {
     const authConfigured =
         typeof expectedUser === 'string' &&
         expectedUser.length > 0 &&
@@ -44,6 +108,15 @@ function createBasicAuth({ expectedUser, expectedPass, realm, skipAuthPaths }) {
         res.set('WWW-Authenticate', `Basic realm="${realm}", charset="UTF-8"`);
         res.set('Cache-Control', 'no-store');
         res.status(401).type('text/plain').send('Authentication required');
+    }
+
+    // ロック中は ID・パスワードを聞き直さない（WWW-Authenticate を付けない）
+    function sendLocked(res, remainingMs) {
+        res.set('Retry-After', String(Math.ceil(remainingMs / 1000)));
+        res.set('Cache-Control', 'no-store');
+        res.status(429)
+            .type('text/plain; charset=utf-8')
+            .send('ログインの失敗が続いたため、しばらく入れません。時間をおいてからやり直してください。');
     }
 
     return function basicAuth(req, res, next) {
@@ -58,21 +131,37 @@ function createBasicAuth({ expectedUser, expectedPass, realm, skipAuthPaths }) {
             return res.status(503).type('text/plain').send('Service unavailable: auth not configured');
         }
 
+        const client = clientIp(req);
+        const remaining = lock.lockedFor(client);
+        if (remaining > 0) {
+            return sendLocked(res, remaining);
+        }
+
+        // ID・パスワードを送っていない呼び出し（ブラウザが最初に聞く前）は失敗に数えない
         const header = req.headers['authorization'] || '';
         if (typeof header !== 'string' || !header.toLowerCase().startsWith('basic ')) {
             return sendUnauthorized(res);
         }
+
+        const failed = () => {
+            const lockedMs = lock.fail(client);
+            if (lockedMs > 0) {
+                console.warn(`[server] login locked client=${shortHash(client)} minutes=${Math.round(lockedMs / 60000)}`);
+                return sendLocked(res, lockedMs);
+            }
+            return sendUnauthorized(res);
+        };
 
         const encoded = header.slice(6).trim();
         let decoded;
         try {
             decoded = Buffer.from(encoded, 'base64').toString('utf-8');
         } catch {
-            return sendUnauthorized(res);
+            return failed();
         }
 
         const sepIdx = decoded.indexOf(':');
-        if (sepIdx < 0) return sendUnauthorized(res);
+        if (sepIdx < 0) return failed();
 
         const user = decoded.slice(0, sepIdx);
         const pass = decoded.slice(sepIdx + 1);
@@ -80,9 +169,10 @@ function createBasicAuth({ expectedUser, expectedPass, realm, skipAuthPaths }) {
         const userOk = safeEqual(user, expectedUser);
         const passOk = safeEqual(pass, expectedPass);
         if (!userOk || !passOk) {
-            return sendUnauthorized(res);
+            return failed();
         }
 
+        lock.clear(client);
         return next();
     };
 }
@@ -113,6 +203,9 @@ const DROP_REQUEST_HEADERS = new Set([
     'x-forwarded-host',
     'x-forwarded-proto',
     'x-real-ip',
+    // Cloudflare の欄は API へ持ち越さない（接続元は x-forwarded-for に入れ直す）
+    'cf-connecting-ip',
+    'true-client-ip',
 ]);
 const DROP_RESPONSE_HEADERS = new Set(['connection', 'keep-alive', 'transfer-encoding']);
 
@@ -135,8 +228,8 @@ function createApiProxy({ upstream, internalKey }) {
             headers['authorization'] = `Bearer ${token}`;
         }
         headers['x-internal-key'] = internalKey;
-        // PIN などの失敗の数え方に使う。送り元が付けた値は捨て、ここで見えた接続元だけを渡す
-        headers['x-forwarded-for'] = req.ip || '';
+        // PIN・管理者ログインの失敗の数え方に使う。送り元が付けた値は捨て、本当の接続元だけを渡す
+        headers['x-forwarded-for'] = clientIp(req);
         headers['host'] = target.host;
 
         const client = target.protocol === 'https:' ? https : http;
@@ -165,7 +258,7 @@ function createApiProxy({ upstream, internalKey }) {
     };
 }
 
-export function createApp({ distDir, env }) {
+export function createApp({ distDir, env, now = Date.now }) {
     const app = express();
     app.disable('x-powered-by');
     app.set('trust proxy', 1); // Render の HTTPS 終端配下で動作
@@ -176,6 +269,11 @@ export function createApp({ distDir, env }) {
             expectedUser: env.BASIC_AUTH_USER,
             expectedPass: env.BASIC_AUTH_PASSWORD,
             realm: env.AUTH_REALM || 'Staff Only',
+            lock: createLoginLock({
+                maxFailures: positiveNumber(env.LOGIN_MAX_FAILURES, 5),
+                lockMs: positiveNumber(env.LOGIN_LOCK_MINUTES, 15) * 60 * 1000,
+                now,
+            }),
             skipAuthPaths: (env.SKIP_AUTH_PATHS || '')
                 .split(',')
                 .map((s) => s.trim())
