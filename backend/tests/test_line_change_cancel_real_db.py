@@ -446,6 +446,98 @@ async def test_naming_an_existing_reservation_while_booking_goes_to_cancelling_t
     assert state["draft"]["autopilot_cancel_reservation_id"] == existing
 
 
+def _filled_in(day: date, at: str) -> dict:
+    """本人が日時を言っていない文に、AI がすでにある予約の日時を補った読み取り（2026-12-25 本物の Gemini）。"""
+    return {
+        "intent": "cancel", "polarity": "negative", "attendance": "unsure_absent", "duration_minutes": 60,
+        "date": day.isoformat(), "time": at, "current_date": day.strftime("%Y/%m/%d"), "current_time": at,
+        "practitioner": "時田",
+    }
+
+
+_SECOND_BOOKING = {"menu_name": "マッスルセラピー", "duration_minutes": 60, "time": "12:00"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["autopilot_confirm_usual", "autopilot_booking_confirm", "adjusting"])
+@pytest.mark.parametrize("words", ["やっぱりキャンセルで", "すみません、キャンセルします", "やっぱり取り消してください"])
+async def test_cancelling_a_second_booking_does_not_reach_the_first_even_if_the_ai_fills_in_its_time(mode, words):
+    """2件目を頼んでいる途中の「やっぱりキャンセルで」は、その手続きをやめるだけ（正解 G5）。
+
+    AI が1件目の日時を補っても、1件目の取消の確認へ進まない。「はい」を押すと、残したい予約が消えてしまう。
+    """
+    async with clinic() as (sessions, ids):
+        day = _day()
+        uid, patient_id = await _patient(sessions)
+        existing = await _book(sessions, patient_id, ids["tokita"], day, "13:00")
+        await _set_state(sessions, uid, mode, {**_SECOND_BOOKING, "date": _day(7).isoformat(), "practitioner_id": ids["tokita"]})
+
+        await send(sessions, uid, words, _filled_in(day, "13:00"))
+        state = await _state(sessions, uid)
+        kept = await _reservation(sessions, existing)
+
+    assert state["mode"] != "autopilot_cancel_confirm"
+    assert not (state["draft"] or {}).get("autopilot_cancel_reservation_id")
+    assert kept.status == "CONFIRMED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    "上田先生の予約をキャンセルで", "前の予約をキャンセルで", "さっき取った予約をキャンセルしたいです", "もう1件の予約をキャンセルで", "13時のをキャンセルで",
+    "前のやつをキャンセルで", "今入ってるのをキャンセルで",
+])
+async def test_pointing_at_the_first_booking_without_its_full_time_still_goes_to_cancelling_it(words):
+    """日付を全部言わなくても、すでにある予約を指していれば、その取消の確認へ進む（正解 G1）。"""
+    async with clinic() as (sessions, ids):
+        day = _day()
+        uid, patient_id = await _patient(sessions)
+        existing = await _book(sessions, patient_id, ids["ueda"], day, "13:00")
+        await _set_state(sessions, uid, "autopilot_confirm_usual", {**_SECOND_BOOKING, "date": _day(7).isoformat(), "practitioner_id": ids["tokita"]})
+
+        await send(sessions, uid, words, _filled_in(day, "13:00"))
+        state = await _state(sessions, uid)
+
+    assert state["mode"] == "autopilot_cancel_confirm"
+    assert state["draft"]["autopilot_cancel_reservation_id"] == existing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    "こっちの予約はキャンセルで", "今回の予約はキャンセルで", "今お願いしている方はキャンセルで", "2件目の予約はキャンセルで",
+    "今の予約はそのままで、こっちはキャンセルで", "前の予約は残して、これはキャンセルで", "{date}の予約はそのままで、こっちはキャンセルで", "{date}は行きます。こっちはキャンセルで",
+])
+async def test_naming_the_new_booking_or_keeping_the_first_does_not_start_cancelling_the_first(words):
+    """いま頼んでいる方を指す文・1件目は残すと言う文で、1件目の取消の確認へ進まない（正解 G5）。"""
+    async with clinic() as (sessions, ids):
+        day = _day()
+        uid, patient_id = await _patient(sessions)
+        existing = await _book(sessions, patient_id, ids["tokita"], day, "13:00")
+        await _set_state(sessions, uid, "autopilot_confirm_usual", {**_SECOND_BOOKING, "date": _day(7).isoformat(), "practitioner_id": ids["tokita"]})
+
+        await send(sessions, uid, words.format(date=f"{day.month}/{day.day}"), _filled_in(day, "13:00"))
+        state = await _state(sessions, uid)
+        kept = await _reservation(sessions, existing)
+
+    assert state["mode"] != "autopilot_cancel_confirm"
+    assert kept.status == "CONFIRMED"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_while_changing_one_booking_does_not_move_to_another_the_ai_filled_in():
+    """変更の途中の「やっぱりキャンセルで」は、変えようとしていた予約の取消（正解 G1・Q04）。AI が補った別の予約ではない。"""
+    async with clinic() as (sessions, ids):
+        uid, patient_id = await _patient(sessions)
+        changing = await _book(sessions, patient_id, ids["tokita"], _day(3), "13:00")
+        await _book(sessions, patient_id, ids["tokita"], _day(5), "15:00")
+        await _set_state(sessions, uid, "autopilot_change_datetime", {"autopilot_change_reservation_id": changing})
+
+        await send(sessions, uid, "やっぱりキャンセルで", _filled_in(_day(5), "15:00"))
+        state = await _state(sessions, uid)
+
+    assert state["mode"] == "autopilot_cancel_confirm"
+    assert state["draft"]["autopilot_cancel_reservation_id"] == changing
+
+
 # ─── X1・D11：どの予約か決まらないときは本人に選ばせる。ボタンは3つまで ───
 
 

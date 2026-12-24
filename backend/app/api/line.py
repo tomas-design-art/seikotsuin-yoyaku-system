@@ -3505,6 +3505,7 @@ async def _route_cancel_request(
             return True
     if mode in _CANCEL_MODES or not (withdraws or _asks_to_cancel(text, parsed_intent)):
         return False
+    parsed_intent = _without_unsaid_reservation(text, parsed_intent)
 
     if mode in _CHANGE_MODES:
         target_id = draft.get("autopilot_change_reservation_id")
@@ -3536,6 +3537,8 @@ async def _route_cancel_request(
         named = _reservations_named(text, parsed_intent, upcoming) or _reservations_at_original_time(
             parsed_intent, upcoming, draft, mode
         )
+        kept = _said_cancel_scope(text, upcoming).keep  # 「12/26は行きます。こっちはキャンセルで」の 12/26（G5）
+        named = [reservation for reservation in named if reservation.id not in kept]
         if not named and _CANCELS_EXISTING_RESERVATION.search(unicodedata.normalize("NFKC", text or "")):
             named = upcoming  # 「今の予約をキャンセル」。2件以上なら一覧から選んでもらう（X1）
         if not upcoming and _names_reservation_outside_draft(text, parsed_intent, draft):
@@ -3733,6 +3736,50 @@ _EXISTING_RESERVATION_WORDS = r"(?:(?:今|いま|もと|元)の(?:ご)?予約|(?
 _CANCELS_EXISTING_RESERVATION = re.compile(
     _EXISTING_RESERVATION_WORDS + r"(?:の方|のほう)?(?:は|を|の|も)?(?:" + _CANCEL_WORDS.pattern + ")", re.IGNORECASE
 )
+
+# 日時を言わずに、すでにある予約を指す言い方（「前の予約」「さっき取った予約」「もう1件のほう」）。「この予約」「その予約」、
+# 動かす先の「16時の予約に」「早い方に」、残すと言っている「前の予約は残して」は含めない
+_POINTS_AT_A_RESERVATION = re.compile(
+    r"(?:(?:(?<![こそ])の|た|る)(?:(?:ご)?予約|ほう|方|やつ|分)|もう(?:1|一|ひと)(?:件|つ)"
+    r"|(?:前|先|最初|元|もと)の(?=[はをも])|(?:入って|取って|取れて|入れて)[いあ]?るの(?=[はをも]))"
+    r"(?!に|へ|が(?:いい|良い|よい|都合|助か)|とは別|(?:の方|のほう)?(?:は|を|も)?(?:そのまま|残|動かさ|行き|伺))"
+)
+# いま頼んでいる方を指す言い方（「こっちの予約」「今お願いしている方」「2件目の予約」）。すでにある予約を指す言葉としては読まない
+_THE_ONE_BEING_MADE = re.compile(
+    r"(?:こっち|こちら|今回|新しい(?:方|ほう)|あと|(?<![午前])後|(?:2|二|ふた)(?:件目|つ目|つめ))の(?:(?:ご)?予約|ほう|方|やつ|分)"
+    r"|(?:今|いま|さっき|先ほど)(?:お願い|おねがい|頼|たの|言|作|取ろう)[^、。,.\s]{0,6}?(?:(?:ご)?予約|ほう|方|やつ|分|の)"
+)
+
+
+def _points_at_a_reservation(body: str) -> bool:
+    """日時を言わずに、すでにある予約を指しているか。"""
+    return bool(
+        _POINTS_AT_EXISTING_RESERVATION.search(body)
+        or _POINTS_AT_A_RESERVATION.search(_THE_ONE_BEING_MADE.sub("", body))
+    )
+
+
+def _without_unsaid_reservation(text: str, parsed: dict | None) -> dict | None:
+    """取消の頼みから、本人が言っていない予約の日時を外す（正解 G5・G1）。
+
+    2件目を頼んでいる途中の「やっぱりキャンセルで」に、AI が1件目の日時を補って返す（2026-12-25 本物の Gemini）。
+    そのまま読むと1件目を指したことになり、「はい」で残したい予約が消える。日時・担当・「前の予約」のどれも
+    言っていない文では、どの予約かは言っていない。日本語の文字が無い文は、言葉の手がかりを読めないので外さない。
+    """
+    body = unicodedata.normalize("NFKC", text or "")
+    if not parsed or not _JAPANESE_CHAR.search(body):
+        return parsed
+    if (
+        _mentions_explicit_date(body)
+        or _mentions_clock_time(body)
+        or _has_vague_time_period(body)
+        or _NAMES_PRACTITIONER_HINT.search(body)
+        or _points_at_a_reservation(body)
+    ):
+        return parsed
+    if not re.search(r"[ぁ-ヿ]", body) and (_says_a_date(body) or _says_a_time(body)):
+        return parsed  # 「取消明天的预约」のような、かなの無い文の日時
+    return {**parsed, "date": None, "time": None, "current_date": None, "current_time": None}
 
 
 def _asks_to_cancel(text: str, parsed: dict | None) -> bool:
@@ -12962,12 +13009,28 @@ def _reservations_at_original_time(
     ]
 
 
+def _reservations_named_by_the_patient(
+    text: str, parsed: dict | None, reservations: list, draft: dict | None, mode: str | None
+) -> list:
+    """新しい予約の途中で、変更元の日時の読み取りが合い、本人もその予約を指している分（Q41・Q20）。
+
+    「16時に変更してください」に、AI がすでにある予約の日時を変更元として補うことがある。言っていない日時は採らない（正解 E4）。
+    日本語の文字が無い文は、言葉の手がかりを読めないので、読み取りのまま採る。
+    """
+    named = _reservations_at_original_time(parsed, reservations, draft, mode)
+    body = unicodedata.normalize("NFKC", text or "")
+    if not named or not _JAPANESE_CHAR.search(body) or _points_at_a_reservation(body):
+        return named
+    said = _said_cancel_scope(text, reservations)
+    return [r for r in named if r.id in said.cancel | said.keep | said.unclear]
+
+
 def _reservations_to_change_named_in(
     text: str, parsed: dict | None, reservations: list, draft: dict | None, mode: str | None
 ) -> list:
     """新しい予約の途中で、変更したいとはっきり指された、すでにある予約（Q20・Q41）。指していなければ空。
     「今の予約」のように指す言葉だけなら、どれかは言っていないので全部（2件以上は、呼ぶ側が一覧から選ばせる）。"""
-    named = _reservations_at_original_time(parsed, reservations, draft, mode)
+    named = _reservations_named_by_the_patient(text, parsed, reservations, draft, mode)
     if named:
         return named
     points = _POINTS_AT_EXISTING_RESERVATION.search(unicodedata.normalize("NFKC", text or ""))
@@ -12983,7 +13046,7 @@ def _names_existing_reservation(
     - いま作っている新しい予約の時刻（「15時を16時に」の15時）→ ほかの日の15時の予約
     - 動かす先の時刻（「16時に変更して」の16時）→ 16時の予約。「16時の予約を」と言われたら指している
     """
-    if _reservations_at_original_time(parsed, reservations, draft, mode):
+    if _reservations_named_by_the_patient(text, parsed, reservations, draft, mode):
         return True
     if not _mentions_explicit_date(text):
         making_date, making_time = _slot_being_made(draft, mode)
