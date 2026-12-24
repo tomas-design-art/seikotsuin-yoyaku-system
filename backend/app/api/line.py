@@ -73,7 +73,7 @@ from app.services.booking_horizon import (
     is_beyond_horizon,
     last_bookable_day,
 )
-from app.services.said_next_day import day_next_to
+from app.services.said_next_day import day_next_to, says_next_day
 from app.services.said_period import settle_added_period, settle_said_period, undecided_away_from
 from app.services.reply_plan import ReplyPlan, plan_for
 from app.services.spoken_minutes import all_lengths, asked_lengths, stated_length, without_lengths
@@ -9101,7 +9101,7 @@ def keep_unsaid_values(text: str, parsed: dict | None, previous: dict | None) ->
 
 async def _settle_next_day(db: AsyncSession, text: str, parsed: dict, previous: dict | None, patient: Patient | None) -> dict:
     """「翌日で」「次の日に」の日付を、話している日（変更のはじめは、今の予約の日）から数えて決める（正解 D8・D13）。"""
-    if parsed.get("intent") == "cancel":
+    if parsed.get("intent") == "cancel" or not says_next_day(text):
         return parsed
     # 確認の途中なら、確認に出している日（変更後の日時・選んだ枠）。その前に見せた候補や下書きの日が残っていても、こちらが先
     draft = previous or {}

@@ -33,6 +33,11 @@ _SAID = re.compile(
 _STEPS = {"two": 2, "next": 1, "before": -1}
 
 
+def says_next_day(text: str | None) -> bool:
+    """「翌日」「次の日」「前の日」を、希望として言っているか。"""
+    return _SAID.search(normalize_input_text(text)) is not None
+
+
 def day_next_to(
     text: str | None, *, discussed: date | None, named_booking: date | None, today: date, says_a_date: Callable[[str], bool]
 ) -> date | None:
