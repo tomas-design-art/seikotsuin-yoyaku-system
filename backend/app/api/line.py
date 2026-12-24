@@ -73,6 +73,7 @@ from app.services.booking_horizon import (
     is_beyond_horizon,
     last_bookable_day,
 )
+from app.services.said_next_day import day_next_to
 from app.services.said_period import settle_added_period, settle_said_period, undecided_away_from
 from app.services.reply_plan import ReplyPlan, plan_for
 from app.services.spoken_minutes import all_lengths, asked_lengths, stated_length, without_lengths
@@ -9098,6 +9099,30 @@ def keep_unsaid_values(text: str, parsed: dict | None, previous: dict | None) ->
     return parsed
 
 
+async def _settle_next_day(db: AsyncSession, text: str, parsed: dict, previous: dict | None, patient: Patient | None) -> dict:
+    """「翌日で」「次の日に」の日付を、話している日（変更のはじめは、今の予約の日）から数えて決める（正解 D8・D13）。"""
+    if parsed.get("intent") == "cancel":
+        return parsed
+    # 確認の途中なら、確認に出している日（変更後の日時・選んだ枠）。その前に見せた候補や下書きの日が残っていても、こちらが先
+    draft = previous or {}
+    confirming = str(draft.get("autopilot_change_start_time_iso") or (draft.get("autopilot_picked_slot") or {}).get("date") or "")[:10]
+    discussed = _parse_iso_date(confirming) or _day_being_discussed(draft)
+    changing = bool(draft.get("autopilot_change_reservation_id")) or parsed.get("intent") == "change" or _has_change_intent(text)
+    if discussed is None and changing and patient is not None:
+        upcoming = await _find_upcoming_reservations(db, patient.id)
+        chosen = draft.get("autopilot_change_reservation_id")
+        target = next((r for r in upcoming if r.id == chosen), upcoming[0] if len(upcoming) == 1 else None)
+        discussed = target.start_time.astimezone(JST).date() if target else None
+    day = day_next_to(
+        text, discussed=discussed, named_booking=_parse_iso_date(parsed.get("current_date")), today=now_jst().date(), says_a_date=_says_a_date
+    )
+    if day is not None:
+        # 「前日」のように、日を言ったかの一覧に無い言い方も、日付を言った文として扱う
+        parsed.update(date=day.isoformat(), date_from_period=True)
+        parsed.pop("date_inherited", None)
+    return parsed
+
+
 async def _parse_said(
     text: str, *, db: AsyncSession, previous: dict | None, patient: Patient | None = None, **kwargs
 ) -> dict:
@@ -9105,6 +9130,7 @@ async def _parse_said(
 
     - 言っていない日付・時刻は採らない（keep_unsaid_values）
     - 「来年の4月」「半年後」「夏ごろ」の日付は、コードが時期から決める（settle_said_period・正解 D20）
+    - 「翌日で」「次の日に」の日付は、コードが話している日から数える（_settle_next_day・正解 D8）
     - 「3時」が 03:00 か 15:00 かは、コードが診療時間・見せた候補・今ある予約から決める（settle_said_times・正解 CD56）
     """
     if _ENTRY_ANSWER.get():
@@ -9115,6 +9141,7 @@ async def _parse_said(
     if parsed.get("intent") != "question" or classify_question(text) in {None, "availability"}:
         # 休診日・勤務の質問の「4月」は、予約の希望の時期ではない
         parsed = settle_said_period(text, parsed, today=now_jst().date(), last_day=last_bookable_day())
+        parsed = await _settle_next_day(db, text, parsed, previous, patient)
     booked: set[int] = set()
     about_a_booking = parsed.get("intent") in {"change", "cancel"} or parsed.get("current_date") or parsed.get("current_time")
     if patient is not None and about_a_booking and needs_opening_hours(text):
