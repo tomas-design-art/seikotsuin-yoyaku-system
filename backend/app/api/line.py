@@ -73,6 +73,7 @@ from app.services.booking_horizon import (
     is_beyond_horizon,
     last_bookable_day,
 )
+from app.services.said_next_day import day_next_to, says_next_day
 from app.services.said_period import settle_added_period, settle_said_period, undecided_away_from
 from app.services.reply_plan import ReplyPlan, plan_for
 from app.services.spoken_minutes import all_lengths, asked_lengths, stated_length, without_lengths
@@ -3505,6 +3506,7 @@ async def _route_cancel_request(
             return True
     if mode in _CANCEL_MODES or not (withdraws or _asks_to_cancel(text, parsed_intent)):
         return False
+    parsed_intent = _without_unsaid_reservation(text, parsed_intent)
 
     if mode in _CHANGE_MODES:
         target_id = draft.get("autopilot_change_reservation_id")
@@ -3536,6 +3538,8 @@ async def _route_cancel_request(
         named = _reservations_named(text, parsed_intent, upcoming) or _reservations_at_original_time(
             parsed_intent, upcoming, draft, mode
         )
+        kept = _said_cancel_scope(text, upcoming).keep  # 「12/26は行きます。こっちはキャンセルで」の 12/26（G5）
+        named = [reservation for reservation in named if reservation.id not in kept]
         if not named and _CANCELS_EXISTING_RESERVATION.search(unicodedata.normalize("NFKC", text or "")):
             named = upcoming  # 「今の予約をキャンセル」。2件以上なら一覧から選んでもらう（X1）
         if not upcoming and _names_reservation_outside_draft(text, parsed_intent, draft):
@@ -3733,6 +3737,50 @@ _EXISTING_RESERVATION_WORDS = r"(?:(?:今|いま|もと|元)の(?:ご)?予約|(?
 _CANCELS_EXISTING_RESERVATION = re.compile(
     _EXISTING_RESERVATION_WORDS + r"(?:の方|のほう)?(?:は|を|の|も)?(?:" + _CANCEL_WORDS.pattern + ")", re.IGNORECASE
 )
+
+# 日時を言わずに、すでにある予約を指す言い方（「前の予約」「さっき取った予約」「もう1件のほう」）。「この予約」「その予約」、
+# 動かす先の「16時の予約に」「早い方に」、残すと言っている「前の予約は残して」は含めない
+_POINTS_AT_A_RESERVATION = re.compile(
+    r"(?:(?:(?<![こそ])の|た|る)(?:(?:ご)?予約|ほう|方|やつ|分)|もう(?:1|一|ひと)(?:件|つ)"
+    r"|(?:前|先|最初|元|もと)の(?=[はをも])|(?:入って|取って|取れて|入れて)[いあ]?るの(?=[はをも]))"
+    r"(?!に|へ|が(?:いい|良い|よい|都合|助か)|とは別|(?:の方|のほう)?(?:は|を|も)?(?:そのまま|残|動かさ|行き|伺))"
+)
+# いま頼んでいる方を指す言い方（「こっちの予約」「今お願いしている方」「2件目の予約」）。すでにある予約を指す言葉としては読まない
+_THE_ONE_BEING_MADE = re.compile(
+    r"(?:こっち|こちら|今回|新しい(?:方|ほう)|あと|(?<![午前])後|(?:2|二|ふた)(?:件目|つ目|つめ))の(?:(?:ご)?予約|ほう|方|やつ|分)"
+    r"|(?:今|いま|さっき|先ほど)(?:お願い|おねがい|頼|たの|言|作|取ろう)[^、。,.\s]{0,6}?(?:(?:ご)?予約|ほう|方|やつ|分|の)"
+)
+
+
+def _points_at_a_reservation(body: str) -> bool:
+    """日時を言わずに、すでにある予約を指しているか。"""
+    return bool(
+        _POINTS_AT_EXISTING_RESERVATION.search(body)
+        or _POINTS_AT_A_RESERVATION.search(_THE_ONE_BEING_MADE.sub("", body))
+    )
+
+
+def _without_unsaid_reservation(text: str, parsed: dict | None) -> dict | None:
+    """取消の頼みから、本人が言っていない予約の日時を外す（正解 G5・G1）。
+
+    2件目を頼んでいる途中の「やっぱりキャンセルで」に、AI が1件目の日時を補って返す（2026-12-25 本物の Gemini）。
+    そのまま読むと1件目を指したことになり、「はい」で残したい予約が消える。日時・担当・「前の予約」のどれも
+    言っていない文では、どの予約かは言っていない。日本語の文字が無い文は、言葉の手がかりを読めないので外さない。
+    """
+    body = unicodedata.normalize("NFKC", text or "")
+    if not parsed or not _JAPANESE_CHAR.search(body):
+        return parsed
+    if (
+        _mentions_explicit_date(body)
+        or _mentions_clock_time(body)
+        or _has_vague_time_period(body)
+        or _NAMES_PRACTITIONER_HINT.search(body)
+        or _points_at_a_reservation(body)
+    ):
+        return parsed
+    if not re.search(r"[ぁ-ヿ]", body) and (_says_a_date(body) or _says_a_time(body)):
+        return parsed  # 「取消明天的预约」のような、かなの無い文の日時
+    return {**parsed, "date": None, "time": None, "current_date": None, "current_time": None}
 
 
 def _asks_to_cancel(text: str, parsed: dict | None) -> bool:
@@ -8951,7 +8999,7 @@ _EXPLICIT_DATE_PATTERN = re.compile(
     r"|今日|本日|明日|あした|あす|明後日|あさって|しあさって"
     r"|今週|来週|再来週|週明け|週末"
     r"|今月|来月|再来月|月末|月初"
-    r"|\d{1,2}\s*日後"
+    r"|\d{1,2}\s*日後|翌々?日|(?:次|つぎ|前)の日(?!程|時|取|にち)|あくる日|明くる日"
 )
 
 
@@ -8977,8 +9025,13 @@ def _day_said_in(text: str, parsed: dict | None) -> bool:
 _DATE_CUE_MORE = re.compile(
     r"\d{4}\s*年|(?:令和|平成|昭和|[RHSrhs])\s*\d{1,2}\s*年|\d{1,2}\s*月"
     r"|[〇一二三四五六七八九十]{1,3}\s*(?:日(?!間)|月)"
-    r"|翌日|翌々日|明々後日|明明後日|昨日|きのう|一昨日|おととい|きょう|今度|さ来週|週|連休|土日|平日|祝日|年末|年始|お盆|GW|ゴールデンウィーク"
+    r"|明々後日|明明後日|昨日|きのう|一昨日|おととい|きょう|今度|さ来週|週|連休|土日|平日|祝日|年末|年始|お盆|GW|ゴールデンウィーク"
+    r"|クリスマス|(?<!ラ)イブ|大晦日|大みそか|元日|元旦|正月|三が日"
     r"|今夜|今晩|今朝|今から|いまから|今すぐ|いますぐ|これから|このあと|このまま|直近|最短|なるべく早|できるだけ早"
+    # 今の予約の日から数えた言い方。「前と同じ」「別の日時」は日のことではないので、「日」で終わるものだけ
+    r"|(?:あと|後|別|違う|ちがう|他|ほか|早い|遅い|近い)\s*の?\s*日(?!間|時|程|付|にち)|前日|数日|同日|初日"
+    r"|翌[朝晩週月年]|来年|年内|年明け|新年|休み明け|[春夏秋冬盆]休み|上旬|中旬|下旬"
+    r"|(?:成人|こども|子ども|子供|海|山|敬老|春分|秋分|文化|スポーツ|みどり|昭和)の日|記念日|誕生日|勤労感謝"
     r"|明天|今天|后天|後天|大后天|昨天|今晚|明早|明晚|星期|礼拜|禮拜|周[一二三四五六日末]|下周|下個|下个|[0-9]{1,2}\s*[号號]|当日|その日|同じ日|別の日|他の日"
     r"|\b(?:today|tomorrow|tonight|next|this|week|weekend|month|day|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
     r"|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b",
@@ -9024,6 +9077,8 @@ def keep_unsaid_values(text: str, parsed: dict | None, previous: dict | None) ->
 
     AI は読み取りのたびに揺れ、「午後でお願いします」に今日の日付を返すことがある（旅 J12：明日の話の途中で今日の枠へ飛び、
     今日で確定した）。日付・時刻の事実はプログラムが決める。AI が null を返したときと同じ形（引き継ぎ扱い）にする。
+    予約の変更では、話している日がまだ無くても捨てる。日付を言っていない「15時でお願いします」は今の予約の日のことで（正解 E4）、
+    AI が今日を補った回だけ、今日への変更の確認が出ていた（旅 J131）。
     施術時間・メニュー・担当は、_stated_duration・_menu_hint_said・_extract_requested_practitioner が本文の言葉を見て同じ守りをしている。
     日本語の文字が無い文（英語・韓国語など）は、手がかりの言葉を読めないので、AI の読みを採る。
     """
@@ -9032,7 +9087,8 @@ def keep_unsaid_values(text: str, parsed: dict | None, previous: dict | None) ->
     previous = previous or {}
     discussed = _day_being_discussed(previous)
     said = _parse_iso_date(parsed.get("date"))
-    if said is not None and discussed is not None and said != discussed and not _says_a_date(text):
+    changing = bool(previous.get("autopilot_change_reservation_id")) or parsed.get("intent") == "change" or _has_change_intent(text)
+    if said is not None and said != discussed and (discussed is not None or changing) and not _says_a_date(text):
         parsed["date"] = None
         parsed["date_inherited"] = True
     previous_time = _parse_hhmm(previous.get("time"))
@@ -9043,6 +9099,30 @@ def keep_unsaid_values(text: str, parsed: dict | None, previous: dict | None) ->
     return parsed
 
 
+async def _settle_next_day(db: AsyncSession, text: str, parsed: dict, previous: dict | None, patient: Patient | None) -> dict:
+    """「翌日で」「次の日に」の日付を、話している日（変更のはじめは、今の予約の日）から数えて決める（正解 D8・D13）。"""
+    if parsed.get("intent") == "cancel" or not says_next_day(text):
+        return parsed
+    # 確認の途中なら、確認に出している日（変更後の日時・選んだ枠）。その前に見せた候補や下書きの日が残っていても、こちらが先
+    draft = previous or {}
+    confirming = str(draft.get("autopilot_change_start_time_iso") or (draft.get("autopilot_picked_slot") or {}).get("date") or "")[:10]
+    discussed = _parse_iso_date(confirming) or _day_being_discussed(draft)
+    changing = bool(draft.get("autopilot_change_reservation_id")) or parsed.get("intent") == "change" or _has_change_intent(text)
+    if discussed is None and changing and patient is not None:
+        upcoming = await _find_upcoming_reservations(db, patient.id)
+        chosen = draft.get("autopilot_change_reservation_id")
+        target = next((r for r in upcoming if r.id == chosen), upcoming[0] if len(upcoming) == 1 else None)
+        discussed = target.start_time.astimezone(JST).date() if target else None
+    day = day_next_to(
+        text, discussed=discussed, named_booking=_parse_iso_date(parsed.get("current_date")), today=now_jst().date(), says_a_date=_says_a_date
+    )
+    if day is not None:
+        # 「前日」のように、日を言ったかの一覧に無い言い方も、日付を言った文として扱う
+        parsed.update(date=day.isoformat(), date_from_period=True)
+        parsed.pop("date_inherited", None)
+    return parsed
+
+
 async def _parse_said(
     text: str, *, db: AsyncSession, previous: dict | None, patient: Patient | None = None, **kwargs
 ) -> dict:
@@ -9050,6 +9130,7 @@ async def _parse_said(
 
     - 言っていない日付・時刻は採らない（keep_unsaid_values）
     - 「来年の4月」「半年後」「夏ごろ」の日付は、コードが時期から決める（settle_said_period・正解 D20）
+    - 「翌日で」「次の日に」の日付は、コードが話している日から数える（_settle_next_day・正解 D8）
     - 「3時」が 03:00 か 15:00 かは、コードが診療時間・見せた候補・今ある予約から決める（settle_said_times・正解 CD56）
     """
     if _ENTRY_ANSWER.get():
@@ -9060,6 +9141,7 @@ async def _parse_said(
     if parsed.get("intent") != "question" or classify_question(text) in {None, "availability"}:
         # 休診日・勤務の質問の「4月」は、予約の希望の時期ではない
         parsed = settle_said_period(text, parsed, today=now_jst().date(), last_day=last_bookable_day())
+        parsed = await _settle_next_day(db, text, parsed, previous, patient)
     booked: set[int] = set()
     about_a_booking = parsed.get("intent") in {"change", "cancel"} or parsed.get("current_date") or parsed.get("current_time")
     if patient is not None and about_a_booking and needs_opening_hours(text):
@@ -10923,6 +11005,43 @@ async def _asks_only_the_clinic_hours(db: AsyncSession, text: str, parsed: dict 
         and not _mentions_clock_time(text)
         and (mode in _CONFIRM_FORM_MODES.values() or not _mentions_explicit_date(text))
         and not (await _conditions_stated_in(db, text, parsed) - {"date"})
+    )
+
+
+async def _asks_what_is_not_decided(db: AsyncSession, text: str, parsed: dict | None) -> bool:
+    """確認・変更・取消・2択の途中に来た、答えの決まっていない質問だけの1通か（「Wi-Fiはありますか？」「鍼もやってますか？」）。
+
+    いまの確認についての問い返し（「この内容で合ってますか？」「どういう意味ですか？」）、別の日時・担当・メニューの希望、
+    予約ボードの事実か院の案内の一覧に答えのある質問は含めない。
+    """
+    parsed = parsed or {}
+    return (
+        parsed.get("intent") == "question"
+        and parsed.get("confidence") != "low"
+        and parsed.get("polarity") not in {"affirmative", "negative"}
+        and classify_question(text) is None
+        and not clinic_faq.topics_asked(text, parsed)
+        and clinic_faq.asks_beyond_the_booking(text)
+        and not _requires_human_priority(parsed, text)
+        and not _mentions_clock_time(text)
+        and not _mentions_explicit_date(text)
+        and not _has_vague_time_period(text)
+        and not _shift_request_minutes(text)
+        and not _has_change_intent(text)
+        and not _asks_to_cancel(text, parsed)
+        and not await _conditions_stated_in(db, text, parsed)
+    )
+
+
+async def _send_to_the_phone_and_reshow(
+    db: AsyncSession, *, user_id: str, reply_token: str | None, patient: Patient, mode: str | None
+) -> None:
+    """答えの決まっていない質問への返事。答えを作らずに医院への電話を案内し、今の質問・確認を出し直す（正解 B7・Q27）。"""
+    await create_notification(
+        db, "line_manual_mode", f"LINE問い合わせ対応: {patient.id}（患者へ電話をお願いする案内を送信）"
+    )
+    await _answer_and_reshow_question(
+        db, user_id=user_id, reply_token=reply_token, answer=clinic_faq.CLINIC_ANSWERS["phone"].answer, mode=mode
     )
 
 
@@ -12962,12 +13081,28 @@ def _reservations_at_original_time(
     ]
 
 
+def _reservations_named_by_the_patient(
+    text: str, parsed: dict | None, reservations: list, draft: dict | None, mode: str | None
+) -> list:
+    """新しい予約の途中で、変更元の日時の読み取りが合い、本人もその予約を指している分（Q41・Q20）。
+
+    「16時に変更してください」に、AI がすでにある予約の日時を変更元として補うことがある。言っていない日時は採らない（正解 E4）。
+    日本語の文字が無い文は、言葉の手がかりを読めないので、読み取りのまま採る。
+    """
+    named = _reservations_at_original_time(parsed, reservations, draft, mode)
+    body = unicodedata.normalize("NFKC", text or "")
+    if not named or not _JAPANESE_CHAR.search(body) or _points_at_a_reservation(body):
+        return named
+    said = _said_cancel_scope(text, reservations)
+    return [r for r in named if r.id in said.cancel | said.keep | said.unclear]
+
+
 def _reservations_to_change_named_in(
     text: str, parsed: dict | None, reservations: list, draft: dict | None, mode: str | None
 ) -> list:
     """新しい予約の途中で、変更したいとはっきり指された、すでにある予約（Q20・Q41）。指していなければ空。
     「今の予約」のように指す言葉だけなら、どれかは言っていないので全部（2件以上は、呼ぶ側が一覧から選ばせる）。"""
-    named = _reservations_at_original_time(parsed, reservations, draft, mode)
+    named = _reservations_named_by_the_patient(text, parsed, reservations, draft, mode)
     if named:
         return named
     points = _POINTS_AT_EXISTING_RESERVATION.search(unicodedata.normalize("NFKC", text or ""))
@@ -12983,7 +13118,7 @@ def _names_existing_reservation(
     - いま作っている新しい予約の時刻（「15時を16時に」の15時）→ ほかの日の15時の予約
     - 動かす先の時刻（「16時に変更して」の16時）→ 16時の予約。「16時の予約を」と言われたら指している
     """
-    if _reservations_at_original_time(parsed, reservations, draft, mode):
+    if _reservations_named_by_the_patient(text, parsed, reservations, draft, mode):
         return True
     if not _mentions_explicit_date(text):
         making_date, making_time = _slot_being_made(draft, mode)
@@ -13906,6 +14041,17 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                 mode=current_mode,
             )
             return
+
+    # 同じ場面の、答えの決まっていない質問（「Wi-Fiはありますか？」）。質問に触れないまま確認だけを出し直さない（Q27）
+    if (
+        not _BUTTON_ANSWER.get()
+        and current_mode in {*_CONFIRM_FORM_MODES.values(), *_CHANGE_MODES, *_CANCEL_MODES}
+        and await _asks_what_is_not_decided(db, text, parsed_intent)
+    ):
+        await _send_to_the_phone_and_reshow(
+            db, user_id=user_id, reply_token=reply_token, patient=line_patient, mode=current_mode
+        )
+        return
 
     # 「1日空いてない？」の「1日」（正解 E2・E3・E5）。予約を取ろうとしている日の話の途中なら、その日のこと
     # （その日が1日なら「ついたち」、そうでなければ「一日じゅう」）。聞き返さず、その日の空きを出す。
@@ -16450,6 +16596,14 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                     mode=current_mode,
                 )
             return
+        notification = f"LINE問い合わせ対応: {line_patient.id}"
+        if (parsed_intent or {}).get("confidence") != "low":
+            # 予約ボードの事実にも院の案内の一覧にも答えの無い質問（「Wi-Fiはありますか」）。答えを作らずに医院への電話を案内し、
+            # 今の質問を出し直す（正解 B7・Q27）。読めなかった返事ではないので、「最初からやり直してください」と言わない
+            await _send_to_the_phone_and_reshow(
+                db, user_id=user_id, reply_token=reply_token, patient=line_patient, mode=current_mode
+            )
+            return
         await _handoff_autopilot_to_human(
             db,
             user_id=user_id,
@@ -16457,7 +16611,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             patient=line_patient,
             text=text,
             parsed_intent=parsed_intent,
-            notification=f"LINE問い合わせ対応: {line_patient.id}",
+            notification=notification,
         )
         return
 
@@ -18270,6 +18424,11 @@ async def _handle_entry_choice_reply(
             answer = await _compose_autopilot_reply(situation, {**facts, "patient_message": text}, parsed)
             await _answer_and_reshow_question(
                 db, user_id=user_id, reply_token=reply_token, answer=answer, mode=_ENTRY_CHOICE_MODE
+            )
+            return "replied"
+        if not has_wish and await _asks_what_is_not_decided(db, text, parsed):
+            await _send_to_the_phone_and_reshow(
+                db, user_id=user_id, reply_token=reply_token, patient=patient, mode=_ENTRY_CHOICE_MODE
             )
             return "replied"
     # AI が返信不要と読んでも、承知の一言は2択への返事。無言にせず、下で出し直す（A04・Q30）

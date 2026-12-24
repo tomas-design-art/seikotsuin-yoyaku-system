@@ -4,7 +4,7 @@
   - 答えは院長が決めた文だけ。AI はどの質問かを一覧から選ぶだけで、文は書かない
   - 手続きの途中なら、答えのあとに今の質問・確認・候補をそのまま出し直す。下書きも予約も動かさない（Q27）
   - 予約の希望・「はい」・料金の質問などと一緒なら、両方に1つの返信で応える（A63・D13）
-  - 一覧に無い質問には答えを作らない
+  - 一覧に無い質問には答えを作らず、医院への電話を案内する（Q27）。PayPay などの QR コード決済も同じ（院長の答え待ち）
 """
 from __future__ import annotations
 
@@ -14,11 +14,12 @@ from app.agents.line_parser import LINE_PARSE_PROMPT, _normalize_result
 from app.api import line
 from app.services import clinic_faq
 from app.services.clinic_context import build_price_guidance_message
+from app.services.line_facts import classify_question
 from app.services.open_price import CANCEL_FEE_GUIDANCE
 from tests.test_line_change_buttons_real_db import _get, _reserve, _setup
 from tests.test_line_change_cancel_real_db import _buttons, _day, _patient, _set_state, _state, clinic
 from tests.test_line_confirm_and_buttons_real_db import _text, press, say
-from tests.test_line_menu_real_db import _reservations
+from tests.test_line_menu_real_db import _menus_and_usual, _reservations
 from tests.test_line_non_text_events_real_db import (
     _asked_for_a_day, _choosing, _confirming, _idle, _same_conversation, _saved,
 )
@@ -216,13 +217,191 @@ async def test_the_cancel_fee_alone_gets_the_rule_of_the_clinic():
     assert "キャンセル料はかかりません" in CANCEL_FEE_GUIDANCE and "当日のご予約のみ" in CANCEL_FEE_GUIDANCE
 
 
+PHONE = clinic_faq.CLINIC_ANSWERS["phone"].answer
+
+
 @pytest.mark.asyncio
-async def test_a_question_that_is_not_on_the_list_gets_no_made_up_answer():
+@pytest.mark.parametrize("words, faq", [
+    ("院内にWi-Fiはありますか？", []),
+    ("PayPayは使えますか？", []),
+    # 本物の Gemini が返した形：一覧で外してあっても「支払い方法」と読む（2026-12-25）
+    ("PayPayは使えますか？", [{"topic": "payment", "quote": "PayPayは使えますか？"}]),
+    ("ペイペイ払いできますか？", [{"topic": "payment", "quote": "ペイペイ払いできますか？"}]),
+    ("支払いは楽天ペイやd払いでもいいですか？", [{"topic": "payment", "quote": "支払いは楽天ペイやd払いでもいいですか？"}]),
+    ("ＱＲコード決済はできますか", [{"topic": "payment", "quote": "QRコード決済はできますか"}]),
+])
+async def test_a_question_that_is_not_on_the_list_is_sent_to_the_phone(words, faq):
+    """答えの決まっていない質問は、答えを作らず、医院への電話を案内する（B7・Q27）。読めなかった返事とは数えない。"""
     async with clinic() as (sessions, _ids):
         uid = await _idle(sessions)
-        sent, _ = await say(sessions, uid, "PayPayは使えますか？", {**QUESTION, "faq": []})
+        sent, _ = await say(sessions, uid, words, {**QUESTION, "confidence": "high", "faq": faq})
+        after = await _saved(sessions, uid)
 
-    assert sent and not [t for t, item in clinic_faq.CLINIC_ANSWERS.items() if item.answer in _text(sent)]
+    assert [m.get("text") for m in sent] == [PHONE]
+    assert after["mode"] == "idle" and after["failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_question_not_on_the_list_while_being_asked_for_a_day_keeps_the_conversation():
+    async with clinic() as (sessions, _ids):
+        uid, *_, asked = await _asked_for_a_day(sessions)
+        before = await _saved(sessions, uid)
+        sent, _ = await say(sessions, uid, "院内にWi-Fiはありますか？", {**QUESTION, "confidence": "high", "faq": []})
+        after = await _saved(sessions, uid)
+
+    assert sent[0]["text"] == PHONE and sent[1:] == asked[-1:], sent
+    _same_conversation(before, after)
+
+
+# 本物の Gemini の読み取りと同じ形：答えの決まっていない質問
+UNLISTED = {**QUESTION, "confidence": "high", "faq": []}
+
+
+async def _confirming_the_usual(sessions, ids) -> tuple[str, int, list[dict]]:
+    """「いつもの内容でよろしいですか」を待っているところ。"""
+    uid, patient_id = await _patient(sessions)
+    await _menus_and_usual(sessions, ids, patient_id)
+    asked, _ = await say(sessions, uid, "予約したいです", {"intent": "new", "date": _day().isoformat()})
+    assert (await _saved(sessions, uid))["mode"] == "autopilot_confirm_usual", asked
+    return uid, patient_id, asked
+
+
+async def _with_a_booking(sessions, ids, *talk) -> tuple[str, int, list[dict]]:
+    uid, patient_id = await _patient(sessions)
+    menus = await _setup(sessions)
+    await _reserve(sessions, patient_id, ids["tokita"], _day(), "11:00", 60, menus["muscle"])
+    asked: list[dict] = []
+    for words, read in talk:
+        asked, _ = await say(sessions, uid, words, read)
+    return uid, patient_id, asked
+
+
+async def _in_scene(sessions, ids, mode: str) -> tuple[str, int, list[dict]]:
+    if mode == "booking":
+        return await _confirming(sessions)
+    if mode == "usual":
+        return await _confirming_the_usual(sessions, ids)
+    cancel, change = ("キャンセルしたいです", {"intent": "cancel"}), ("予約を変更したいです", {"intent": "change"})
+    at_three = ("15時でお願いします", {"intent": "change", "time": "15:00"})
+    return await _with_a_booking(sessions, ids, *{
+        "cancel": [cancel], "change": [change], "change_confirm": [change, at_three],
+    }[mode])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["院内にWi-Fiはありますか？", "ちなみに鍼もやってますか？"])
+@pytest.mark.parametrize("scene", ["booking", "usual", "cancel", "change", "change_confirm"])
+async def test_a_question_not_on_the_list_during_a_confirmation_is_answered_and_the_same_question_comes_back(scene, words):
+    """確認の返事を待っている途中でも、質問に触れないまま確認だけを出し直さない（Q27）。予約も下書きも動かさない。"""
+    async with clinic() as (sessions, ids):
+        uid, patient_id, asked = await _in_scene(sessions, ids, scene)
+        before, booked = await _saved(sessions, uid), [(r.id, r.status, r.start_time) for r in await _reservations(sessions, patient_id)]
+        sent, _ = await say(sessions, uid, words, UNLISTED)
+        after = await _saved(sessions, uid)
+        kept = [(r.id, r.status, r.start_time) for r in await _reservations(sessions, patient_id)]
+
+    assert asked and sent[0]["text"] == PHONE and sent[1:] == asked[-1:], sent
+    _same_conversation(before, after)
+    assert kept == booked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    "はい？", "え？", "これは何ですか？", "どういう意味ですか？", "この内容で合ってますか？", "これで予約完了ですか？", "大丈夫ですか？",
+    "本当に取れてますか？", "どうすればいいですか？", "もう一度お願いできますか？", "ほかにはありますか？", "Is this correct?", "什么意思？",
+])
+async def test_asking_about_the_confirmation_itself_only_brings_it_back(words):
+    """確認そのものへの問い返しに「お電話ください」と返さない。今までどおり、同じ確認を出し直す。"""
+    async with clinic() as (sessions, ids):
+        uid, *_ = await _in_scene(sessions, ids, "booking")
+        mode = (await _saved(sessions, uid))["mode"]
+        sent, _ = await say(sessions, uid, words, UNLISTED)
+        after = await _saved(sessions, uid)
+
+    assert PHONE not in _text(sent), _text(sent)
+    assert after["mode"] == mode and [b.get("label") for b in _buttons(sent)] == ["はい", "いいえ"], sent
+
+
+@pytest.mark.asyncio
+async def test_a_question_not_on_the_list_at_the_two_choices_is_answered_and_the_choices_come_back():
+    async with clinic() as (sessions, ids):
+        uid, patient_id, asked = await _with_a_booking(
+            sessions, ids, (f"{_day(9).month}/{_day(9).day}の15時でお願いします", {"intent": "new", "date": _day(9).isoformat(), "time": "15:00"})
+        )
+        before = await _saved(sessions, uid)
+        assert before["mode"] == line._ENTRY_CHOICE_MODE, asked
+        sent, _ = await say(sessions, uid, "院内にWi-Fiはありますか？", UNLISTED)
+        after = await _saved(sessions, uid)
+
+    assert sent[0]["text"] == PHONE and sent[1:] == asked[-1:], sent
+    _same_conversation(before, after)
+
+
+@pytest.mark.parametrize("words, category", [
+    # 施術やサービスの有無。営業時間の事実を渡すと、AI が「行っておりません」と作って答える
+    ("鍼もやってますか？", None), ("ちなみに鍼もやってますか？", None), ("はりはやっていますか", None), ("はりやってますか", None), ("明日は鍼やってますか？", None),
+    ("お灸ってやってます？", None), ("ヘッドスパとかやってますか", None), ("インソールの作成はやっていますか？", None),
+    ("COCO整骨院さんは鍼もやってますか？", None), ("どんなメニューをやっていますか？", "menu_info"),
+    # 開いているかの質問は、今までどおり営業時間
+    ("やってますか？", "business_hours"), ("今日やってますか？", "business_hours"), ("いまやってますか", "business_hours"),
+    ("明日はやっていますか？", "business_hours"), ("土日もやってますか？", "business_hours"), ("日曜もやってますか", "business_hours"),
+    ("31日はやってますか？", "business_hours"), ("年末年始はやっていますか？", "business_hours"), ("お盆もやってますか？", "business_hours"),
+    ("クリスマスってやってますか？", "business_hours"), ("夜遅くまでやってますか？", "business_hours"), ("夜もやってますか？", "business_hours"),
+    ("何時くらいまでやってますか？", "business_hours"), ("まだやってますか？", "business_hours"), ("もうやってますか？", "business_hours"),
+    ("明日は普通にやってますか？", "business_hours"), ("通常通りやっていますか？", "business_hours"), ("そちらはやってますか？", "business_hours"),
+    ("整骨院さんやってますか？", "business_hours"), ("今日は台風ですがやってますか？", "business_hours"), ("雨でもやってますか？", "business_hours"),
+    ("鍼は何時からやってますか？", "business_hours"),
+])
+def test_whether_a_treatment_is_offered_is_not_the_opening_hours(words, category):
+    assert classify_question(words) == category
+
+
+@pytest.mark.parametrize("words, category", [
+    # 自分の予約の質問。予約ボードから答えられるので、答えの決まっていない質問（電話の案内）にしない
+    ("いつの予約ですか？", "reservation_status"), ("いつのご予約でしたっけ", "reservation_status"), ("それっていつの予約？", "reservation_status"),
+    ("何時の予約ですか", "reservation_status"), ("どの予約のことですか？", "reservation_status"), ("何の予約でしょうか", "reservation_status"),
+    ("予約はいつですか？", "reservation_status"),
+    # これから取る枠の空きの質問は、今までどおり
+    ("いつの予約が空いてますか？", "availability"), ("いつの予約なら取れますか？", None), ("どの予約でしたら空いてますか", "availability"),
+    ("何時の予約だと空いてますか", "availability"), ("何時の予約ですと空いてますか", "availability"),
+])
+def test_asking_which_booking_it_is_is_about_ones_own_booking(words, category):
+    assert classify_question(words) == category
+
+
+@pytest.mark.asyncio
+async def test_whether_a_treatment_is_offered_is_sent_to_the_phone():
+    """「鍼もやってますか？」。決まりの無いことを、行っている・行っていないと答えない（B7）。"""
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        sent, _ = await say(sessions, uid, "鍼もやってますか？", UNLISTED)
+
+    assert [m.get("text") for m in sent] == [PHONE]
+
+
+@pytest.mark.asyncio
+async def test_a_question_the_ai_could_not_read_still_gets_the_retry_guidance():
+    """AI が自信の無い読み取りで質問としたもの（「え？」）は、これまでどおり やり直しの案内（I1）。"""
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        sent, _ = await say(sessions, uid, "え？どういう？", {**QUESTION, "confidence": "low", "faq": []})
+        after = await _saved(sessions, uid)
+
+    assert "最初からやり直してください" in _text(sent) and after["failures"] == 1
+
+
+def test_a_qr_payment_beside_another_question_is_sent_to_the_phone():
+    read = {"faq": [{"topic": "parking", "quote": "駐車場は？"}, {"topic": "payment", "quote": "PayPayは？"}]}
+    topics = clinic_faq.topics_asked("駐車場は？PayPayは？", read)
+    assert [item["topic"] for item in topics] == ["parking", "phone"]
+    assert clinic_faq.answer_for(topics) == PARKING + "\n\n" + PHONE
+    both = {"faq": [{"topic": "phone", "quote": "腰が痛い"}, {"topic": "payment", "quote": "PayPayは？"}]}
+    assert [item["topic"] for item in clinic_faq.topics_asked("腰が痛い。PayPayは？", both)] == ["phone"]
+
+
+@pytest.mark.parametrize("words", ["カードは使えますか？", "Suicaで払えますか", "iDかQUICPayは使えますか", "支払い方法は？", "電子マネーOK？"])
+def test_cards_and_electronic_money_keep_the_decided_answer(words):
+    assert [item["topic"] for item in clinic_faq.topics_asked(words, asks("payment", words))] == ["payment"]
 
 
 @pytest.mark.parametrize("text, kept", [

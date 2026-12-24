@@ -194,6 +194,54 @@ def test_the_offer_cannot_be_turned_into_something_else(polished, expected):
     assert expected in reason
 
 
+def _nearest_first_offer() -> ReplyPlan:
+    """言われた 15:00 を1番に、近い順に並べた候補（ボタンの番号も、会話の箱の番号も、この順）。"""
+    from app.services.reply_plan import plan_for
+
+    def candidate(start: str, end: str, name: str = "時田") -> dict:
+        return {"date": "2026-12-17", "start": start, "end": end, "label": f"12/17(木) {start}〜（担当: {name}）"}
+
+    return plan_for(
+        "offer_alternatives",
+        {"alternatives": [candidate("15:00", "16:00"), candidate("15:00", "16:00", "上田"), candidate("14:00", "15:00")]},
+    )
+
+
+_OFFER_TAIL = "\n\nご希望の番号を教えていただけますか？ほかのお時間をご希望でしたら、お時間をお知らせください。"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # 時刻の早い順に並べ替える（番号は 1・2・3 のまま。2026-12-25 本物の AI で起きた形）
+        ["1. 12/17(木) 14:00〜（担当: 時田）", "2. 12/17(木) 15:00〜（担当: 時田）", "3. 12/17(木) 15:00〜（担当: 上田）"],
+        # 同じ時刻どうしで、担当だけを入れ替える
+        ["1. 12/17(木) 15:00〜（担当: 上田）", "2. 12/17(木) 15:00〜（担当: 時田）", "3. 12/17(木) 14:00〜（担当: 時田）"],
+        # 番号ごと並べ替える（読む順が変わるだけだが、ボタンの順と違う）
+        ["3. 12/17(木) 14:00〜（担当: 時田）", "1. 12/17(木) 15:00〜（担当: 時田）", "2. 12/17(木) 15:00〜（担当: 上田）"],
+        # 日付を書き換える
+        ["1. 12/15(木) 15:00〜（担当: 時田）", "2. 12/17(木) 15:00〜（担当: 上田）", "3. 12/17(木) 14:00〜（担当: 時田）"],
+    ],
+)
+def test_a_number_must_stay_on_the_same_candidate(lines):
+    """「1」と答えた患者さんの予約が、本文の1番と別の時刻・担当で進まないこと（正解 D8）。"""
+    polished = "現在、以下のお時間に空きがございます。\n\n" + "\n".join(lines) + _OFFER_TAIL
+    assert "候補の番号と中身が違う" in (_nearest_first_offer().rejects(polished) or "")
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["1. 12/17(木) 15:00〜（担当: 時田）", "2. 12/17(木) 15:00〜（担当: 上田）", "3. 12/17(木) 14:00〜（担当: 時田）"],
+        # 書き方だけの違い（月日・全角の記号）は止めない
+        ["1．12月17日（木） 15:00〜（担当：時田）", "2．12月17日（木） 15:00〜（担当：上田）", "3．12月17日（木） 14:00〜（担当：時田）"],
+    ],
+)
+def test_the_same_candidates_in_another_notation_are_accepted(lines):
+    polished = "現在、以下のお時間に空きがございます。\n\n" + "\n".join(lines) + _OFFER_TAIL
+    assert _nearest_first_offer().rejects(polished) is None
+
+
 def test_a_question_asks_only_for_what_is_missing():
     """受け取った項目は事実として置き、足りない項目だけを尋ねる。"""
     from app.services.reply_plan import plan_for

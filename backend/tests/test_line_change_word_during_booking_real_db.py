@@ -113,6 +113,53 @@ async def test_a_bare_change_word_then_change_button_starts_the_change_of_the_ex
     assert state["mode"].startswith("autopilot_change"), state["mode"]
 
 
+def _filled_in(existing_day, **said) -> dict:
+    """本人が元の日時を言っていない文に、AI がすでにある予約の日時を補った読み取り（取消では 2026-12-25 に本物の Gemini で出た）。"""
+    return {"intent": "change", "current_date": existing_day.isoformat(), "current_time": "11:00", **said}
+
+
+@pytest.mark.asyncio
+async def test_a_change_word_restates_the_new_booking_even_if_the_ai_fills_in_the_existing_time():
+    """「16時に変更してください」は、AI が1件目の日時を補っても、作っている途中の予約の言い直し（Q41）。1件目の変更へ進まない。"""
+    async with clinic() as (sessions, ids):
+        uid, _patient_id, _rid, existing_day, new_day, _asked = await _with_reservation_and_new_draft(sessions, ids)
+        sent, _ = await say(sessions, uid, "16時に変更してください", _filled_in(existing_day, time="16:00"))
+        clock = await _state(sessions, uid)
+        assert clock["mode"] == "autopilot_booking_confirm", clock["mode"]
+        assert (clock["draft"].get("date"), clock["draft"].get("time")) == (new_day.isoformat(), "16:00"), clock["draft"]
+
+        await say(sessions, uid, "こっちの予約を40分に変更してください", _filled_in(existing_day, duration_minutes=40))
+        minutes = await _state(sessions, uid)
+        assert not minutes["mode"].startswith("autopilot_change"), minutes["mode"]
+        assert minutes["draft"].get("duration_minutes") == 40, minutes["draft"]
+
+
+@pytest.mark.asyncio
+async def test_a_bare_change_word_asks_which_even_if_the_ai_fills_in_the_existing_time():
+    """「変更したいです」だけなら、AI が1件目の日時を補っても、［新しく予約する］［予約を変更する］で聞く（Q41）。"""
+    async with clinic() as (sessions, ids):
+        uid, _patient_id, _rid, existing_day, _new_day, _asked = await _with_reservation_and_new_draft(sessions, ids)
+        mid = await _state(sessions, uid)
+        sent, _ = await say(sessions, uid, "変更したいです", _filled_in(existing_day))
+        state = await _state(sessions, uid)
+
+    assert _labels(sent) == ["新しく予約する", "予約を変更する"], _labels(sent)
+    assert state["mode"] == mid["mode"] and state["draft"] == mid["draft"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["11時の予約を16時に変更してください", "前の予約を16時に変更してください", "11時を16時に変更してください"])
+async def test_pointing_at_the_existing_reservation_still_changes_it(words):
+    """元の時刻や「前の予約」で指していれば、日付を言わなくても、すでにある予約の変更（Q20・Q41）。"""
+    async with clinic() as (sessions, ids):
+        uid, _patient_id, rid, existing_day, _new_day, _asked = await _with_reservation_and_new_draft(sessions, ids)
+        await say(sessions, uid, words, _filled_in(existing_day, time="16:00"))
+        state = await _state(sessions, uid)
+
+    assert state["mode"].startswith("autopilot_change"), state["mode"]
+    assert state["draft"].get("autopilot_change_reservation_id") == rid
+
+
 @pytest.mark.asyncio
 async def test_a_bare_change_word_without_any_reservation_asks_what_to_change_not_the_phone():
     async with clinic() as (sessions, ids):

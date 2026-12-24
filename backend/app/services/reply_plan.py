@@ -106,6 +106,22 @@ def _numbers(text: str) -> set[str]:
     return {digits.lstrip("0") or "0" for digits in _DIGITS.findall(unicodedata.normalize("NFKC", text or ""))}
 
 
+# 番号つきの候補の行（「1. 12/17(木) 15:00〜（担当: 時田）」）と、その中の担当の名前
+_NUMBERED_LINE = re.compile(r"(?m)^[ \t]*(\d{1,2})\.[ \t]*(\S.*)$")
+_IN_CHARGE = re.compile(r"担当[ \t]*:[ \t]*([^)・\s]+)")
+
+
+def _candidate_facts(line: str) -> tuple[list[int], list[str]]:
+    """候補1行の中身（日付・時刻・分数の数字を書いてある順に、と担当の名前）。10/8 と 10月8日 は同じになる。"""
+    body = unicodedata.normalize("NFKC", line)
+    return [int(digits) for digits in _DIGITS.findall(body)], _IN_CHARGE.findall(body)
+
+
+def _numbered_candidates(text: str) -> list[tuple[int, tuple[list[int], list[str]]]]:
+    body = unicodedata.normalize("NFKC", text or "")
+    return [(int(number), _candidate_facts(line)) for number, line in _NUMBERED_LINE.findall(body)]
+
+
 @dataclass
 class ReplyPlan:
     """1通の返信に入れてよいものの全部。ここに無いものは書けない。"""
@@ -167,6 +183,12 @@ class ReplyPlan:
         for pattern, label in _GROUNDED_CLAIMS:
             if pattern.search(polished) and not pattern.search(skeleton):
                 return f"骨格に無い{label}を伝えている"
+
+        # 「1番」が骨格の1番と同じ候補のままか。ボタンと会話の箱は骨格の順なので、本文だけ並べ替わると、
+        # 「1」と答えた患者さんの予約が別の時刻で進む（2026-12-25 本物の AI で、近い順を時刻の順に並べ替えた）。
+        expected = [(index, _candidate_facts(option)) for index, option in enumerate(self.options, 1)]
+        if expected and _numbered_candidates(polished) != expected:
+            return "候補の番号と中身が違う"
 
         added_fields = _labeled_fields(polished) - _labeled_fields(skeleton)
         if added_fields:

@@ -1,7 +1,7 @@
 """院の案内（駐車場・服装・支払い方法など）の質問への、決まった答え（院長 2026-12-24）。
 
 - 答えの文はここに書いたものだけ。AI には書かせない。AI が決めるのは「どの質問か」（下の一覧から選ぶ）と「文のどこか」だけ
-- 一覧に無い質問には答えを作らない（医院への電話の案内など、いままでの流れに任せる）
+- 一覧に無い質問には答えを作らず、医院への電話を案内する（phone の文。正解 Q27）
 - 金額（clinic_context の料金の案内）・キャンセル料（open_price）・営業時間や先生の休み（予約ボードの事実）は、ここでは扱わない
 """
 from __future__ import annotations
@@ -121,6 +121,13 @@ CLINIC_ANSWERS: dict[str, ClinicAnswer] = {
     ),
 }
 
+# QR コード決済を名指しした言葉。使えるかは院長の答え待ちなので、「電子マネーをご利用いただけます」と答えない
+_QR_PAYMENT = re.compile(
+    r"pay\s*pay|ペイペイ|ぺいぺい|QR|キューアール|(?:コード|バーコード)\s*(?:決済|払い|支払い)|楽天\s*(?:ペイ|pay)|d\s*払い|メルペイ|ファミペイ"
+    r"|(?:au|line|ali|wechat|we\s*chat)\s*pay|アリペイ|ウィーチャット|支付宝|微信",
+    re.IGNORECASE,
+)
+
 # 質問を除いたあとに残っても、用件ではない言葉
 _NOT_A_MATTER = re.compile(
     r"すみません(?:が)?|すいません(?:が)?|恐れ入りますが?|ちなみに|それと|それから|あと(?:は)?|また|ところで|質問(?:です|なんですが|ですが)"
@@ -131,6 +138,32 @@ _NOT_A_MATTER = re.compile(
 
 def _nfkc(text: str | None) -> str:
     return unicodedata.normalize("NFKC", text or "")
+
+
+# いま出している確認・質問についての言葉。これがある文は、院についての別の質問とは数えない
+_ABOUT_THIS_BOOKING = re.compile(
+    r"これ|この|それ|その|あれ|内容|予約|確認|確定|変更|変え|取消|取り消|キャンセル|どういう|意味|本当|ほんと|合って|間違|ボタン|押|返事|返信"
+    r"|どれ|どっち|どちら|どうすれ|どうやって|もう一度|もう1|わから|分から|お願い|(?:ほか|他|別)(?:に|は|の(?:日|時|候補|枠|人))|次[のは]"
+    r"|先生|担当|院長|メニュー|いつも|前回|空き|空いて|埋ま|取れ|とれ|時間|時刻|日程|日にち|曜日|\d\s*分|早[いくめ]|遅[いくめ]|ずら|以降|以前"
+)
+# 除いたあとに何も残らなければ、院について何かを尋ねてはいない（「え？」「大丈夫ですか？」「何ですか？」）
+_NO_TOPIC = re.compile(
+    r"はい|いいえ|ええ|うん|大丈夫|平気|よろし|オーケー|ok|マジ|ホント|ウソ|なぜ|なに|なん|何|どう|どこ|いつ|誰"
+    r"|でしょう?|です|ます|ません|ありま?|けど|って|[かねよのがをもにとではえあんっ]",
+    re.IGNORECASE,
+)
+
+
+def asks_beyond_the_booking(text: str | None) -> bool:
+    """手続きの途中の質問が、いまの確認のことではなく、院についての別の質問か（「院内にWi-Fiはありますか？」）。
+
+    かなの無い文（英語・中国語など）は、確認への問い返しと見分けられないので数えない。
+    """
+    body = _nfkc(text)
+    if _ABOUT_THIS_BOOKING.search(body) or not re.search(r"[ぁ-んァ-ヶ]", body):
+        return False
+    rest = _NO_TOPIC.sub("", _NOT_A_MATTER.sub("", body))
+    return bool(re.search(r"[^\W\d_ぁ-ん]", rest)) or len(rest) >= 3
 
 
 def topics_for_prompt() -> str:
@@ -152,9 +185,18 @@ def topics_asked(text: str | None, parsed: dict | None) -> list[dict]:
 
     「何時までやっていますか」は営業時間の質問で、予約ボードの事実から答える。AI は最終受付と読むことがあるので、
     最終受付は、文に「受付」とあるときだけにする。
+    PayPay などの QR コード決済は、一覧から外してあっても AI が支払い方法と読むことがあるので、医院への電話の案内にする。
     """
-    topics = (parsed or {}).get("faq") or []
-    return [item for item in topics if item["topic"] != "last_reception" or "受付" in _nfkc(text)]
+    said = _nfkc(text)
+    kept: dict[str, dict] = {}
+    for item in (parsed or {}).get("faq") or []:
+        topic = item["topic"]
+        if topic == "last_reception" and "受付" not in said:
+            continue
+        if topic == "payment" and _QR_PAYMENT.search(said):
+            topic = "phone"
+        kept.setdefault(topic, {**item, "topic": topic})
+    return list(kept.values())
 
 
 def answer_for(topics: list[dict]) -> str:
