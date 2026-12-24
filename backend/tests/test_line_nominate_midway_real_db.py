@@ -20,6 +20,7 @@ import pytest
 
 from app.api import line as line_api
 from app.services import confirmation
+from app.services.clinic_context import build_clinic_context, format_clinic_context_for_prompt
 from app.utils.datetime_jst import JST
 from tests.test_line_change_buttons_real_db import _reserve, _setup
 from tests.test_line_change_cancel_real_db import _buttons, _day, _patient, clinic, send
@@ -28,9 +29,11 @@ from tests.test_line_confirm_and_buttons_real_db import _text
 from tests.test_line_menu_real_db import _reservations
 from tests.test_line_same_day_lead_real_db import TODAY, _now, _press_at, _say_at, _state
 from tests.test_line_today_options_real_db import (
+    TOMORROW,
     _ask,
     _candidates,
     _day_busy,
+    _named,
     _no_tomorrow,
     _ready,
     _usual,
@@ -265,6 +268,21 @@ async def test_d17_after_naming_the_practitioner_the_next_minutes_change_keeps_t
     assert state["draft"]["practitioner_id"] == ids["tokita"]
 
 
+@pytest.mark.asyncio
+async def test_every_bookable_practitioner_is_listed_for_the_ai_even_without_any_day_off():
+    """AI に渡す院の情報に、予約を受けられる施術者の名前が全員載る（休みの登録が無い人も）。
+
+    載っていないと、AI が「その先生はリストにいない」と読んで、指名を返さない（2026-12-25 旅 J109）。
+    """
+    async with clinic() as (sessions, _ids):
+        async with sessions() as db:
+            context = await build_clinic_context(db)
+    prompt = format_clinic_context_for_prompt(context)
+
+    listed = next(line for line in prompt.splitlines() if line.startswith("予約を受けられる施術者:"))
+    assert "上田" in listed and "時田" in listed, prompt
+
+
 # ─── 部品の単体：名指しの見分け ───
 
 
@@ -280,6 +298,22 @@ async def test_d17_after_naming_the_practitioner_the_next_minutes_change_keeps_t
         "上田先生の方がいいです",
         "上田先生指名で",
         "時田 先生でお願いします",
+        # 名前と日時を「の」でつなぐ言い方（2026-12-25 本物の Gemini の旅 J109）
+        "じゃあ上田先生の15時でお願いします",
+        "上田先生の15時で",
+        "上田さんの明日の15時がいいです",
+        "上田先生の12/18の11時にしてください",
+        "上田先生の明後日の10:30に変更してください",
+        "上田先生の15時からお願いします",
+        "上田先生の15時から予約したいです",
+        "上田先生の15時で予約してください",
+        "上田先生の15時で予約しておいてください",
+        "上田先生の15時で予約していただけますか",
+        "上田先生の15時で60分お願いしたいです",
+        "上田先生の午後でお願いします",
+        "上田先生の土曜日の15時頃でお願いします",
+        "上田先生の15時の枠でお願いします",
+        "上田先生の15時半を希望します",
     ],
 )
 def test_names_practitioner_detects_a_nomination(text):
@@ -294,6 +328,21 @@ def test_names_practitioner_detects_a_nomination(text):
         "上田先生ですか？",
         "上田先生はいますか",
         "上田先生は何時からですか",
+        # 名前と日時があっても、すでにある予約の話・質問・断りは名指しではない
+        "上田先生の15時の予約をキャンセルで",
+        "上田先生の15時をキャンセルしたいです",
+        "上田先生の15時を16時に変更してください",
+        "上田先生の15時から16時の予約を取り消してください",
+        "上田先生の15時で取ってある予約をやめたいです",
+        "上田先生の15時で予約しているのですが",
+        "上田先生の15時から予約したのですが",
+        "上田先生の15時でお願いしていた者です",
+        "上田先生の15時は行けません",
+        "上田先生の15時じゃなくて16時で",
+        "上田先生の15時でもいいです",
+        "上田先生の15時で合ってますか？",
+        "上田先生の15時でしたっけ",
+        "上田先生の電話でお願いします",
         "今日の15時でお願いします",
         "はい",
         "",
@@ -455,6 +504,45 @@ async def test_naming_with_a_time_after_the_today_offer_confirms_that_time_as_be
     text = _text(sent)
     assert state["mode"] == "autopilot_slot_confirm", text
     assert "15:00" in text and "上田" in text and "空きがございません" not in text, text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", ["じゃあ上田先生の15時でお願いします", "上田先生の15時がいいです"])
+async def test_naming_the_practitioner_joined_to_the_time_books_that_practitioner_even_when_the_ai_misses_the_name(said):
+    """「上田先生の15時で」：AI が担当を返さず、前回の担当の希望（ref_practitioner:previous）を補っても、上田の 15:00 を案内して、上田で予約が入る（正解 D8・A4）。
+
+    本物の Gemini の旅 J109：指名が消えて「時田の空きがございません」と答え、時田の別の時刻を先に並べた（2026-12-25）。
+    """
+    async with clinic() as (sessions, ids):
+        uid, patient_id, _ = await _ready(sessions, ids)
+        # 明日の 15:00 は時田が埋まっていて、上田は空いている
+        await _day_busy(sessions, ids["tokita"], ("10:00", "15:00"), ("16:00", "20:00"), day=TOMORROW)
+        await _ask(sessions, uid, _now(10, 15), "明日の15時に時田先生でお願いします", _named("15:00", date=TOMORROW.isoformat()))
+        await _say_at(sessions, uid, _now(10, 16), "担当は誰でもかまいません", {**_AI_NO_PRACTITIONER, "constraints": ["duration:60"]})
+        sent, _ = await _say_at(
+            sessions,
+            uid,
+            _now(10, 17),
+            said,
+            # AI は、日付も今日と読み違えて返す（本物の結果の値）
+            {**_AI_NO_PRACTITIONER, "time": "15:00", "date": TODAY.isoformat(),
+             "constraints": ["ref_practitioner:previous"]},
+        )
+        text = _text(sent)
+        found = [(c["practitioner_id"], c["start"]) for c in _candidates(await _state(sessions, uid))]
+        assert found[0] == (ids["ueda"], "15:00") and {who for who, _start in found} == {ids["ueda"]}, (found, text)
+        assert "時田" not in text and "空きがございません" not in text, text
+
+        sent, _ = await _say_at(sessions, uid, _now(10, 18), "1番でお願いします", {**_AI_NO_PRACTITIONER, "intent": "other"})
+        assert "15:00" in _text(sent) and "上田" in _text(sent), _text(sent)
+        await _press_at(sessions, uid, _now(10, 19), sent, "はい")
+        booked = [
+            (r.practitioner_id, r.start_time.astimezone(JST).strftime("%H:%M"))
+            for r in await _reservations(sessions, patient_id)
+            if r.start_time.astimezone(JST).date() == TOMORROW
+        ]
+
+    assert booked == [(ids["ueda"], "15:00")]
 
 
 @pytest.mark.asyncio

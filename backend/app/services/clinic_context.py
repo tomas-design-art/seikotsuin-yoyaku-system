@@ -288,7 +288,11 @@ def format_clinic_context_for_prompt(context: dict) -> str:
     if open_days:
         lines.append(f"診療日: {', '.join(open_days)}")
 
-    for practitioner in context.get("practitioners") or []:
+    practitioners = context.get("practitioners") or []
+    if practitioners:
+        # 休みの登録が無い人も名前を載せる。載っていないと、AI が「その先生は在籍していない」と読んで指名を落とす（2026-12-25 旅 J109）
+        lines.append(f"予約を受けられる施術者: {', '.join(p['name'] for p in practitioners)}")
+    for practitioner in practitioners:
         parts = [f"施術者 {practitioner['name']}"]
         if practitioner.get("off_days"):
             parts.append(f"休み: {', '.join(practitioner['off_days'])}")
