@@ -356,6 +356,19 @@ def test_whether_a_treatment_is_offered_is_not_the_opening_hours(words, category
     assert classify_question(words) == category
 
 
+@pytest.mark.parametrize("words, category", [
+    # 自分の予約の質問。予約ボードから答えられるので、答えの決まっていない質問（電話の案内）にしない
+    ("いつの予約ですか？", "reservation_status"), ("いつのご予約でしたっけ", "reservation_status"), ("それっていつの予約？", "reservation_status"),
+    ("何時の予約ですか", "reservation_status"), ("どの予約のことですか？", "reservation_status"), ("何の予約でしょうか", "reservation_status"),
+    ("予約はいつですか？", "reservation_status"),
+    # これから取る枠の空きの質問は、今までどおり
+    ("いつの予約が空いてますか？", "availability"), ("いつの予約なら取れますか？", None), ("どの予約でしたら空いてますか", "availability"),
+    ("何時の予約だと空いてますか", "availability"), ("何時の予約ですと空いてますか", "availability"),
+])
+def test_asking_which_booking_it_is_is_about_ones_own_booking(words, category):
+    assert classify_question(words) == category
+
+
 @pytest.mark.asyncio
 async def test_whether_a_treatment_is_offered_is_sent_to_the_phone():
     """「鍼もやってますか？」。決まりの無いことを、行っている・行っていないと答えない（B7）。"""
