@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     homepage_api_key: str = ""  # ホームページのサーバーが付ける合言葉
     rpa_api_key: str = ""  # HotPepper の RPA が Authorization: Bearer で付ける合言葉
     daily_report_api_key: str = ""  # 日計表のツールが Authorization: Bearer で付ける合言葉
+    # 暗証番号・管理者ログインのロック（接続元ごと）。この長さより新しい失敗を数え、回数に達したらこの長さロック
+    login_max_failures: int = 5
+    login_lock_minutes: int = 15
 
     class Config:
         env_file = str(_ENV_FILE)

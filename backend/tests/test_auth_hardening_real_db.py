@@ -23,7 +23,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -170,6 +170,59 @@ async def test_a_wrong_admin_id_also_counts_as_a_failure():
             for i in range(5)
         ]
     assert codes == [401, 401, 401, 401, 429]
+
+
+async def _age_failures(sessions, minutes: int) -> int:
+    """記録してある失敗の行の最終更新を minutes 分前にずらす（時間がたったことにする）。"""
+    async with sessions() as db:
+        rows = (await db.execute(select(Setting).where(Setting.key.like("%_failures:%")))).scalars().all()
+        for row in rows:
+            await db.execute(
+                Setting.__table__.update()
+                .where(Setting.id == row.id)
+                .values(updated_at=func.now() - timedelta(minutes=minutes))
+            )
+        await db.commit()
+        return len(rows)
+
+
+@pytest.mark.asyncio
+async def test_failures_older_than_the_lock_window_do_not_add_up():
+    # 2026-12-03：接続元が正しく取れると、院の回線の失敗はまとめて数えられる。
+    # 何週間かかけて合計5回間違えただけで院がロックされないよう、15分より前の失敗は数えない
+    seed = {"admin_username": "boss", "admin_password_hash": pwd_context.hash("correct-horse")}
+    async with isolated_client(seed) as (client, sessions):
+        early = [(await _login(client, f"wrong-{i}")).status_code for i in range(4)]
+        assert await _age_failures(sessions, minutes=16) == 1
+        later = [(await _login(client, f"again-{i}")).status_code for i in range(4)]
+        fifth_in_window = await _login(client, "again-5")
+
+    assert early == [401, 401, 401, 401]
+    assert later == [401, 401, 401, 401]
+    assert fifth_in_window.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_the_pin_lock_also_counts_only_recent_failures():
+    async with isolated_client({"staff_pin": "2468"}) as (client, sessions):
+        pin = lambda value: client.post("/api/auth/staff-login", json={"pin": value}, headers={"X-Forwarded-For": "203.0.113.20"})  # noqa: E731
+        early = [(await pin("1111")).status_code for _ in range(4)]
+        await _age_failures(sessions, minutes=16)
+        after_a_while = (await pin("1111")).status_code
+        correct = (await pin("2468")).status_code
+
+    assert early == [401, 401, 401, 401]
+    assert after_a_while == 401
+    assert correct == 200
+
+
+@pytest.mark.asyncio
+async def test_the_lock_limits_come_from_the_settings(monkeypatch):
+    monkeypatch.setattr(app_settings, "login_max_failures", 2, raising=False)
+    seed = {"admin_username": "boss", "admin_password_hash": pwd_context.hash("correct-horse")}
+    async with isolated_client(seed) as (client, _sessions):
+        codes = [(await _login(client, f"wrong-{i}", ip="203.0.113.30")).status_code for i in range(2)]
+    assert codes == [401, 429]
 
 
 @pytest.mark.asyncio

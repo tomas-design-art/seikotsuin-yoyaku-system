@@ -1,5 +1,5 @@
 """2段階認証API（スタッフPIN + 管理者ID/パスワード）"""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 from typing import Optional
@@ -24,30 +24,27 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 ALGORITHM = "HS256"
 STAFF_TOKEN_HOURS = 24
 ADMIN_TOKEN_HOURS = 8
-STAFF_LOGIN_MAX_FAILURES = 5
-STAFF_LOGIN_LOCK_MINUTES = 15
-ADMIN_LOGIN_MAX_FAILURES = 5
-ADMIN_LOGIN_LOCK_MINUTES = 15
-
-# 失敗が続いたら一時的にロックする。接続元ごとに数える（キーは settings の行）
+# 失敗が続いたら一時的にロックする。接続元ごとに数える（キーは settings の行）。
+# 接続元は画面のサーバーが渡す本当の接続元（X-Forwarded-For の先頭）。
+# 回数と長さは設定（LOGIN_MAX_FAILURES・LOGIN_LOCK_MINUTES）。数えるのはロックの長さより新しい失敗だけ。
 _LOGIN_LOCKS = {
     "staff": {
         "failures": "staff_pin_failures:",
         "lock_until": "staff_pin_lock_until:",
-        "max_failures": STAFF_LOGIN_MAX_FAILURES,
-        "lock_minutes": STAFF_LOGIN_LOCK_MINUTES,
         "locked": "PIN入力の失敗が続いたため、一時的にロックされています",
         "now_locked": "PIN入力の失敗が続いたため、一時的にロックしました",
     },
     "admin": {
         "failures": "admin_login_failures:",
         "lock_until": "admin_login_lock_until:",
-        "max_failures": ADMIN_LOGIN_MAX_FAILURES,
-        "lock_minutes": ADMIN_LOGIN_LOCK_MINUTES,
         "locked": "ログインの失敗が続いたため、一時的にロックされています",
         "now_locked": "ログインの失敗が続いたため、一時的にロックしました",
     },
 }
+
+
+def _lock_limits() -> tuple[int, timedelta]:
+    return max(1, app_settings.login_max_failures), timedelta(minutes=max(1, app_settings.login_lock_minutes))
 
 
 def _create_token(role: str, expires_delta: timedelta) -> str:
@@ -118,15 +115,23 @@ async def _require_login_not_locked(db: AsyncSession, kind: str, client_key: str
 
 async def _record_login_failure(db: AsyncSession, kind: str, client_key: str) -> None:
     lock = _LOGIN_LOCKS[kind]
+    max_failures, window = _lock_limits()
     key = f"{lock['failures']}{client_key}"
-    raw_count = await _get_setting(db, key)
-    try:
-        count = int(raw_count or "0") + 1
-    except ValueError:
+    row = (await db.execute(select(Setting).where(Setting.key == key))).scalar_one_or_none()
+    # 最後の失敗がロックの長さより前なら、数え直す（院の回線で何週間かかけて合計5回、でロックしない）
+    last = row.updated_at if row is not None else None
+    if last is not None and last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    if row is None or (last is not None and now_jst() - last >= window):
         count = 1
+    else:
+        try:
+            count = int(row.value or "0") + 1
+        except ValueError:
+            count = 1
 
-    if count >= lock["max_failures"]:
-        lock_until = now_jst() + timedelta(minutes=lock["lock_minutes"])
+    if count >= max_failures:
+        lock_until = now_jst() + window
         await _set_setting(db, f"{lock['lock_until']}{client_key}", lock_until.isoformat())
         await _set_setting(db, key, str(count))
         await db.commit()

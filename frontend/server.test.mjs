@@ -23,7 +23,7 @@ function listen(server) {
     return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
-async function startScreenServer(extraEnv = {}) {
+async function startScreenServer(extraEnv = {}, options = {}) {
     const app = createApp({
         distDir,
         env: {
@@ -33,6 +33,7 @@ async function startScreenServer(extraEnv = {}) {
             INTERNAL_API_KEY: 'internal-test-key',
             ...extraEnv,
         },
+        ...options,
     });
     const server = http.createServer(app);
     const port = await listen(server);
@@ -211,4 +212,99 @@ test('`node server.js` で起動し、中継の設定が無くても画面を返
     } finally {
         child.kill();
     }
+});
+
+// ─── 本当の接続元と、入口のログインのロック（オーナーの判断 2026-12-03） ───
+// Render の手前の Cloudflare は、本当の接続元を CF-Connecting-IP に入れる（送り手が自分で付けると断る）。
+// X-Forwarded-For の最後は Render・Cloudflare の手前の住所で、通信のたびに変わる。
+
+const WRONG = 'Basic ' + Buffer.from('staff:wrong-password').toString('base64');
+
+function from(ip, authorization) {
+    const headers = { 'CF-Connecting-IP': ip };
+    if (authorization) headers.Authorization = authorization;
+    return { headers };
+}
+
+test('API へ渡す接続元は CF-Connecting-IP（本当の接続元）。Cloudflare の欄そのものは渡さない', async () => {
+    const { server, base } = await startScreenServer();
+    await fetch(`${base}/api/auth/staff-login`, {
+        method: 'POST',
+        headers: {
+            Authorization: BASIC,
+            'CF-Connecting-IP': '198.51.100.7',
+            'True-Client-IP': '198.51.100.7',
+            'X-Forwarded-For': '203.0.113.99, 10.1.2.3',
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ pin: '0000' }),
+    });
+    server.close();
+    const got = received.at(-1);
+    assert.equal(got.headers['x-forwarded-for'], '198.51.100.7');
+    assert.equal(got.headers['cf-connecting-ip'], undefined);
+    assert.equal(got.headers['true-client-ip'], undefined);
+});
+
+test('入口のログイン：同じ接続元から5回続けて間違えると15分ロック。正しい値でも入れない。ほかの接続元は入れる', async () => {
+    const { server, base } = await startScreenServer();
+    const firstFour = [];
+    for (let i = 0; i < 4; i++) firstFour.push((await fetch(`${base}/`, from('203.0.113.50', WRONG))).status);
+    const fifth = await fetch(`${base}/`, from('203.0.113.50', WRONG));
+    const whileLocked = await fetch(`${base}/`, from('203.0.113.50', BASIC));
+    const lockedApi = await fetch(`${base}/api/reservations/`, from('203.0.113.50', BASIC));
+    const otherPlace = await fetch(`${base}/`, from('198.51.100.8', BASIC));
+    server.close();
+    assert.deepEqual(firstFour, [401, 401, 401, 401]);
+    assert.equal(fifth.status, 429);
+    assert.equal(fifth.headers.get('www-authenticate'), null);
+    assert.equal(whileLocked.status, 429);
+    assert.equal(lockedApi.status, 429);
+    assert.equal(otherPlace.status, 200);
+});
+
+test('入口のログイン：ID とパスワードを送っていない（ブラウザが最初に聞く前の）呼び出しは数えない', async () => {
+    const { server, base } = await startScreenServer();
+    const asks = [];
+    for (let i = 0; i < 8; i++) asks.push((await fetch(`${base}/`, from('203.0.113.51'))).status);
+    const correct = await fetch(`${base}/`, from('203.0.113.51', BASIC));
+    server.close();
+    assert.ok(asks.every((status) => status === 401));
+    assert.equal(correct.status, 200);
+});
+
+test('入口のログイン：ロックは15分で解け、15分より前の失敗は数えない', async () => {
+    let clock = 1_000_000;
+    const { server, base } = await startScreenServer({}, { now: () => clock });
+    for (let i = 0; i < 4; i++) await fetch(`${base}/`, from('203.0.113.52', WRONG));
+    clock += 16 * 60 * 1000;
+    const afterAWhile = [];
+    for (let i = 0; i < 4; i++) afterAWhile.push((await fetch(`${base}/`, from('203.0.113.52', WRONG))).status);
+    const fifthInWindow = await fetch(`${base}/`, from('203.0.113.52', WRONG));
+    clock += 15 * 60 * 1000 + 1000;
+    const afterLock = await fetch(`${base}/`, from('203.0.113.52', BASIC));
+    server.close();
+    assert.deepEqual(afterAWhile, [401, 401, 401, 401]);
+    assert.equal(fifthInWindow.status, 429);
+    assert.equal(afterLock.status, 200);
+});
+
+test('入口のログイン：正しく入れたら、それまでの失敗は消える', async () => {
+    const { server, base } = await startScreenServer();
+    for (let i = 0; i < 4; i++) await fetch(`${base}/`, from('203.0.113.53', WRONG));
+    const ok = await fetch(`${base}/`, from('203.0.113.53', BASIC));
+    const again = [];
+    for (let i = 0; i < 4; i++) again.push((await fetch(`${base}/`, from('203.0.113.53', WRONG))).status);
+    server.close();
+    assert.equal(ok.status, 200);
+    assert.deepEqual(again, [401, 401, 401, 401]);
+});
+
+test('入口のログイン：回数と時間は設定で変えられる', async () => {
+    const { server, base } = await startScreenServer({ LOGIN_MAX_FAILURES: '2', LOGIN_LOCK_MINUTES: '1' });
+    const first = await fetch(`${base}/`, from('203.0.113.54', WRONG));
+    const second = await fetch(`${base}/`, from('203.0.113.54', WRONG));
+    server.close();
+    assert.equal(first.status, 401);
+    assert.equal(second.status, 429);
 });
