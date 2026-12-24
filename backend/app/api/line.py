@@ -9025,6 +9025,7 @@ _DATE_CUE_MORE = re.compile(
     r"\d{4}\s*年|(?:令和|平成|昭和|[RHSrhs])\s*\d{1,2}\s*年|\d{1,2}\s*月"
     r"|[〇一二三四五六七八九十]{1,3}\s*(?:日(?!間)|月)"
     r"|翌日|翌々日|明々後日|明明後日|昨日|きのう|一昨日|おととい|きょう|今度|さ来週|週|連休|土日|平日|祝日|年末|年始|お盆|GW|ゴールデンウィーク"
+    r"|クリスマス|(?<!ラ)イブ|大晦日|大みそか|元日|元旦|正月|三が日"
     r"|今夜|今晩|今朝|今から|いまから|今すぐ|いますぐ|これから|このあと|このまま|直近|最短|なるべく早|できるだけ早"
     r"|明天|今天|后天|後天|大后天|昨天|今晚|明早|明晚|星期|礼拜|禮拜|周[一二三四五六日末]|下周|下個|下个|[0-9]{1,2}\s*[号號]|当日|その日|同じ日|別の日|他の日"
     r"|\b(?:today|tomorrow|tonight|next|this|week|weekend|month|day|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
@@ -9071,6 +9072,8 @@ def keep_unsaid_values(text: str, parsed: dict | None, previous: dict | None) ->
 
     AI は読み取りのたびに揺れ、「午後でお願いします」に今日の日付を返すことがある（旅 J12：明日の話の途中で今日の枠へ飛び、
     今日で確定した）。日付・時刻の事実はプログラムが決める。AI が null を返したときと同じ形（引き継ぎ扱い）にする。
+    予約の変更では、話している日がまだ無くても捨てる。日付を言っていない「15時でお願いします」は今の予約の日のことで（正解 E4）、
+    AI が今日を補った回だけ、今日への変更の確認が出ていた（旅 J131）。
     施術時間・メニュー・担当は、_stated_duration・_menu_hint_said・_extract_requested_practitioner が本文の言葉を見て同じ守りをしている。
     日本語の文字が無い文（英語・韓国語など）は、手がかりの言葉を読めないので、AI の読みを採る。
     """
@@ -9079,7 +9082,8 @@ def keep_unsaid_values(text: str, parsed: dict | None, previous: dict | None) ->
     previous = previous or {}
     discussed = _day_being_discussed(previous)
     said = _parse_iso_date(parsed.get("date"))
-    if said is not None and discussed is not None and said != discussed and not _says_a_date(text):
+    changing = bool(previous.get("autopilot_change_reservation_id")) or parsed.get("intent") == "change" or _has_change_intent(text)
+    if said is not None and said != discussed and (discussed is not None or changing) and not _says_a_date(text):
         parsed["date"] = None
         parsed["date_inherited"] = True
     previous_time = _parse_hhmm(previous.get("time"))
@@ -16513,6 +16517,19 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                     mode=current_mode,
                 )
             return
+        notification = f"LINE問い合わせ対応: {line_patient.id}"
+        if (parsed_intent or {}).get("confidence") != "low":
+            # 予約ボードの事実にも院の案内の一覧にも答えの無い質問（「Wi-Fiはありますか」）。答えを作らずに医院への電話を案内し、
+            # 今の質問を出し直す（正解 B7・Q27）。読めなかった返事ではないので、「最初からやり直してください」と言わない
+            await create_notification(db, "line_manual_mode", f"{notification}（患者へ電話をお願いする案内を送信）")
+            await _answer_and_reshow_question(
+                db,
+                user_id=user_id,
+                reply_token=reply_token,
+                answer=clinic_faq.CLINIC_ANSWERS["phone"].answer,
+                mode=current_mode,
+            )
+            return
         await _handoff_autopilot_to_human(
             db,
             user_id=user_id,
@@ -16520,7 +16537,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             patient=line_patient,
             text=text,
             parsed_intent=parsed_intent,
-            notification=f"LINE問い合わせ対応: {line_patient.id}",
+            notification=notification,
         )
         return
 

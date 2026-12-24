@@ -4,7 +4,7 @@
   - 答えは院長が決めた文だけ。AI はどの質問かを一覧から選ぶだけで、文は書かない
   - 手続きの途中なら、答えのあとに今の質問・確認・候補をそのまま出し直す。下書きも予約も動かさない（Q27）
   - 予約の希望・「はい」・料金の質問などと一緒なら、両方に1つの返信で応える（A63・D13）
-  - 一覧に無い質問には答えを作らない
+  - 一覧に無い質問には答えを作らず、医院への電話を案内する（Q27）。PayPay などの QR コード決済も同じ（院長の答え待ち）
 """
 from __future__ import annotations
 
@@ -216,13 +216,65 @@ async def test_the_cancel_fee_alone_gets_the_rule_of_the_clinic():
     assert "キャンセル料はかかりません" in CANCEL_FEE_GUIDANCE and "当日のご予約のみ" in CANCEL_FEE_GUIDANCE
 
 
+PHONE = clinic_faq.CLINIC_ANSWERS["phone"].answer
+
+
 @pytest.mark.asyncio
-async def test_a_question_that_is_not_on_the_list_gets_no_made_up_answer():
+@pytest.mark.parametrize("words, faq", [
+    ("院内にWi-Fiはありますか？", []),
+    ("PayPayは使えますか？", []),
+    # 本物の Gemini が返した形：一覧で外してあっても「支払い方法」と読む（2026-12-25）
+    ("PayPayは使えますか？", [{"topic": "payment", "quote": "PayPayは使えますか？"}]),
+    ("ペイペイ払いできますか？", [{"topic": "payment", "quote": "ペイペイ払いできますか？"}]),
+    ("支払いは楽天ペイやd払いでもいいですか？", [{"topic": "payment", "quote": "支払いは楽天ペイやd払いでもいいですか？"}]),
+    ("ＱＲコード決済はできますか", [{"topic": "payment", "quote": "QRコード決済はできますか"}]),
+])
+async def test_a_question_that_is_not_on_the_list_is_sent_to_the_phone(words, faq):
+    """答えの決まっていない質問は、答えを作らず、医院への電話を案内する（B7・Q27）。読めなかった返事とは数えない。"""
     async with clinic() as (sessions, _ids):
         uid = await _idle(sessions)
-        sent, _ = await say(sessions, uid, "PayPayは使えますか？", {**QUESTION, "faq": []})
+        sent, _ = await say(sessions, uid, words, {**QUESTION, "confidence": "high", "faq": faq})
+        after = await _saved(sessions, uid)
 
-    assert sent and not [t for t, item in clinic_faq.CLINIC_ANSWERS.items() if item.answer in _text(sent)]
+    assert [m.get("text") for m in sent] == [PHONE]
+    assert after["mode"] == "idle" and after["failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_question_not_on_the_list_while_being_asked_for_a_day_keeps_the_conversation():
+    async with clinic() as (sessions, _ids):
+        uid, *_, asked = await _asked_for_a_day(sessions)
+        before = await _saved(sessions, uid)
+        sent, _ = await say(sessions, uid, "院内にWi-Fiはありますか？", {**QUESTION, "confidence": "high", "faq": []})
+        after = await _saved(sessions, uid)
+
+    assert sent[0]["text"] == PHONE and sent[1:] == asked[-1:], sent
+    _same_conversation(before, after)
+
+
+@pytest.mark.asyncio
+async def test_a_question_the_ai_could_not_read_still_gets_the_retry_guidance():
+    """AI が自信の無い読み取りで質問としたもの（「え？」）は、これまでどおり やり直しの案内（I1）。"""
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        sent, _ = await say(sessions, uid, "え？どういう？", {**QUESTION, "confidence": "low", "faq": []})
+        after = await _saved(sessions, uid)
+
+    assert "最初からやり直してください" in _text(sent) and after["failures"] == 1
+
+
+def test_a_qr_payment_beside_another_question_is_sent_to_the_phone():
+    read = {"faq": [{"topic": "parking", "quote": "駐車場は？"}, {"topic": "payment", "quote": "PayPayは？"}]}
+    topics = clinic_faq.topics_asked("駐車場は？PayPayは？", read)
+    assert [item["topic"] for item in topics] == ["parking", "phone"]
+    assert clinic_faq.answer_for(topics) == PARKING + "\n\n" + PHONE
+    both = {"faq": [{"topic": "phone", "quote": "腰が痛い"}, {"topic": "payment", "quote": "PayPayは？"}]}
+    assert [item["topic"] for item in clinic_faq.topics_asked("腰が痛い。PayPayは？", both)] == ["phone"]
+
+
+@pytest.mark.parametrize("words", ["カードは使えますか？", "Suicaで払えますか", "iDかQUICPayは使えますか", "支払い方法は？", "電子マネーOK？"])
+def test_cards_and_electronic_money_keep_the_decided_answer(words):
+    assert [item["topic"] for item in clinic_faq.topics_asked(words, asks("payment", words))] == ["payment"]
 
 
 @pytest.mark.parametrize("text, kept", [

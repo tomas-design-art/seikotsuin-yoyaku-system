@@ -1,7 +1,7 @@
 """院の案内（駐車場・服装・支払い方法など）の質問への、決まった答え（院長 2026-12-24）。
 
 - 答えの文はここに書いたものだけ。AI には書かせない。AI が決めるのは「どの質問か」（下の一覧から選ぶ）と「文のどこか」だけ
-- 一覧に無い質問には答えを作らない（医院への電話の案内など、いままでの流れに任せる）
+- 一覧に無い質問には答えを作らず、医院への電話を案内する（phone の文。正解 Q27）
 - 金額（clinic_context の料金の案内）・キャンセル料（open_price）・営業時間や先生の休み（予約ボードの事実）は、ここでは扱わない
 """
 from __future__ import annotations
@@ -121,6 +121,13 @@ CLINIC_ANSWERS: dict[str, ClinicAnswer] = {
     ),
 }
 
+# QR コード決済を名指しした言葉。使えるかは院長の答え待ちなので、「電子マネーをご利用いただけます」と答えない
+_QR_PAYMENT = re.compile(
+    r"pay\s*pay|ペイペイ|ぺいぺい|QR|キューアール|(?:コード|バーコード)\s*(?:決済|払い|支払い)|楽天\s*(?:ペイ|pay)|d\s*払い|メルペイ|ファミペイ"
+    r"|(?:au|line|ali|wechat|we\s*chat)\s*pay|アリペイ|ウィーチャット|支付宝|微信",
+    re.IGNORECASE,
+)
+
 # 質問を除いたあとに残っても、用件ではない言葉
 _NOT_A_MATTER = re.compile(
     r"すみません(?:が)?|すいません(?:が)?|恐れ入りますが?|ちなみに|それと|それから|あと(?:は)?|また|ところで|質問(?:です|なんですが|ですが)"
@@ -152,9 +159,18 @@ def topics_asked(text: str | None, parsed: dict | None) -> list[dict]:
 
     「何時までやっていますか」は営業時間の質問で、予約ボードの事実から答える。AI は最終受付と読むことがあるので、
     最終受付は、文に「受付」とあるときだけにする。
+    PayPay などの QR コード決済は、一覧から外してあっても AI が支払い方法と読むことがあるので、医院への電話の案内にする。
     """
-    topics = (parsed or {}).get("faq") or []
-    return [item for item in topics if item["topic"] != "last_reception" or "受付" in _nfkc(text)]
+    said = _nfkc(text)
+    kept: dict[str, dict] = {}
+    for item in (parsed or {}).get("faq") or []:
+        topic = item["topic"]
+        if topic == "last_reception" and "受付" not in said:
+            continue
+        if topic == "payment" and _QR_PAYMENT.search(said):
+            topic = "phone"
+        kept.setdefault(topic, {**item, "topic": topic})
+    return list(kept.values())
 
 
 def answer_for(topics: list[dict]) -> str:
