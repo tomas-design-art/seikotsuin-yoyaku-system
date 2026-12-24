@@ -5,6 +5,7 @@ import json
 import re
 from typing import Optional
 
+from app.services.clinic_faq import read_topics, topics_for_prompt
 from app.services.confirmation import says_hai
 from app.utils.datetime_jst import now_jst
 
@@ -50,7 +51,7 @@ LINE_PARSE_PROMPT = """あなたは接骨院の熟練予約秘書AIです。患�
 {menu_list}
 
 出力JSON（全キー必須）:
-{{"intent":"new | change | cancel | question | other","has_reservation_intent":true,"name":null,"menu_hint":null,"practitioner":null,"date":null,"time":null,"current_date":null,"current_time":null,"duration_minutes":null,"constraints":[],"polarity":"affirmative | negative | none","confidence":"high | medium | low","needs_human":false,"conversation_goal":null,"reply_action":"reply | no_reply","attendance":null}}
+{{"intent":"new | change | cancel | question | other","has_reservation_intent":true,"name":null,"menu_hint":null,"practitioner":null,"date":null,"time":null,"current_date":null,"current_time":null,"duration_minutes":null,"constraints":[],"polarity":"affirmative | negative | none","confidence":"high | medium | low","needs_human":false,"conversation_goal":null,"reply_action":"reply | no_reply","attendance":null,"faq":[]}}
 
 intent: new=新規予約/空き確認、change=日時変更、cancel=取消/行けない、other=お礼・雑談・相槌。
 question=院の情報を尋ねている。営業時間・休診日・料金・領収書に加え、**施術者の出勤や休みを尋ねる質問も question**。
@@ -78,6 +79,12 @@ attendance: 予約の来院に関わる連絡の「意味」だけを読む。�
   "unsure_absent"＝上のうち、行けない様子（体調不良・どうしても都合がつかない等）がはっきり読める文。例:「行けないかもしれない」「体調が悪くて」
   "ok"＝前に伝えた支障が解消して予定どおり行ける、と言っている文。例:「やっぱり予定どおり行けます」「大丈夫そうです」
   どちらでもなければ null。
+faq: 院の案内を尋ねる質問が入っているとき、下の一覧から当てはまるものだけを {{"topic":"一覧の英語名","quote":"メッセージの中の、その質問の部分をそのまま抜き出した文字"}} で入れる。
+  言い回しや言語に関係なく、意味で選ぶ。一覧に無い質問・金額を尋ねる質問・キャンセル料の質問は入れない。無ければ []。
+  quote には、その質問だけを一字一句そのまま入れる。「はい」・日時の希望・あいさつなど、質問ではない部分は含めない。
+  質問ではなく、希望や事情として言っているだけの文（「保険でお願いします」「子どもが熱を出して」「駐車場を探しているので遅れます」）は入れない。
+  「何時までやっていますか」は営業時間、「女性の先生はいますか」は先生の質問なので、入れない。
+{faq_topics}
 name は患者の自己申告だけ。クレーム、緊急性の高い痛み、領収書・保険・料金の個別相談は needs_human=true。
 conversation_goal は、直近の会話と今回の発言を踏まえて、次の返信で患者に何を自然に確認・案内すべきかを日本語で短く書く。
 これは患者へそのまま送る文章ではない。必要な日時・メニュー・候補が足りない場合も、何を聞くべきかは会話の流れからあなたが決める。
@@ -463,6 +470,7 @@ def _normalize_result(parsed: dict, profile_name: str | None, previous: dict | N
     result["polarity"] = result.get("polarity") if result.get("polarity") in {"affirmative", "negative", "none"} else "none"
     result["confidence"] = result.get("confidence") if result.get("confidence") in {"high", "medium", "low"} else "medium"
     result["needs_human"] = bool(result.get("needs_human"))
+    result["faq"] = read_topics(parsed.get("faq"))
     goal = result.get("conversation_goal")
     result["conversation_goal"] = str(goal).strip()[:240] if isinstance(goal, str) and goal.strip() else None
     result["reply_action"] = result.get("reply_action") if result.get("reply_action") in {"reply", "no_reply"} else "reply"
@@ -669,12 +677,13 @@ async def _ai_parse(
                                      clinic_block=format_clinic_context_for_prompt(clinic_context or {}),
                                      history_block=_format_history_for_prompt(recent_history),
                                      conversation_state=json.dumps(conversation_state or {}, ensure_ascii=False, default=str),
+                                     faq_topics=topics_for_prompt(),
                                      menu_list="\n".join(f"- {name}" for name in menu_names or []) or "- 未登録",
                                  )}
                     ],
                 }
             ],
-            "generationConfig": {"temperature": 0, "maxOutputTokens": 512},
+            "generationConfig": {"temperature": 0, "maxOutputTokens": 768},
         }
 
         async with httpx.AsyncClient() as client:

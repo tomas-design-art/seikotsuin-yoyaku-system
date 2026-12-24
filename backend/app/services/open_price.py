@@ -2,7 +2,7 @@
 
 - 尋ねている・料金しだいだと言っている間は、「はい」と一緒でも予約・変更・取消を実行しない（正解 CD106・CD107）。
   「料金は分かっているのでお願いします」のように、尋ねても条件にしてもいない文は数えない。
-- キャンセル料がかかるかは、決まりが書かれていない事実。料金ページの文では答えず、医院への電話を案内する（正解 CD112・A84）。
+- キャンセル料がかかるかには、院の決まり（院長 2026-12-24）を決まった文で答える（正解 CD112・A84）。
 """
 from __future__ import annotations
 
@@ -12,7 +12,11 @@ import unicodedata
 from app.services.confirm_words import CANCEL_WORDS
 from app.services.line_facts import ASKS_THE_PRICE
 
-CANCEL_FEE_GUIDANCE = "キャンセル料につきましては、お手数ですが、医院に直接お電話ください。"
+CANCEL_FEE_GUIDANCE = (
+    "キャンセル料はかかりません。\n"
+    "ただ、キャンセルがあまりにも多い場合は、ご予約をお断りし、当日のご予約のみとさせていただく場合がございます。\n"
+    "キャンセルは、分かり次第早めにご連絡いただけますと幸いです。"
+)
 
 _PRICE = re.compile(ASKS_THE_PRICE + r"|お金|代金")
 _CANCEL_FEE = re.compile(r"(?:キャンセル|取り?消し?)(?:料|代|の?(?:費用|手数料))")

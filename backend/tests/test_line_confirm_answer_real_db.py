@@ -5,7 +5,7 @@
   - Q04・Q05・CD16：確認の途中の「行けなくなりました」「キャンセルしたい」。新しい予約は手続きをやめるだけ、変更はその予約の取消の確認
   - P34 A57：「キャンセルしないでください」は、同じ確認の出し直し
   - Q38・Q40・CD07：いいえ のあと、断られた日時だけを外す。メニュー・分数・担当は残す。一緒に言われた新しい希望も受ける
-  - CD96・CD106・CD107・CD112：料金の質問・条件がついた はい では進めない。キャンセル料は医院への電話を案内する
+  - CD96・CD106・CD107・CD112：料金の質問・条件がついた はい では進めない。キャンセル料は院長が決めた文で答える（B8）
   - F12・CD93・P20 A27・P34 A27・P35 A27：「早めにお願いします」は、もっと早い時間の枠を探す話
   - CD73：これからの予約が1件だけの人の「両方キャンセルで」は、その1件への はい
 
@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from app.api import line
+from app.services.open_price import CANCEL_FEE_GUIDANCE
 from app.utils.datetime_jst import JST
 from tests import test_line_setup_wishes_real_db as setup_wishes
 from tests.test_line_booked_replies_real_db import careless_wording  # noqa: F401  （言い回しの代わり。autouse の fixture）
@@ -696,7 +697,7 @@ async def test_a_question_about_the_cancellation_fee_points_to_the_clinic_phone(
         scene = await _scene(sessions, ids, kind)
         sent, _ = await say(sessions, scene.uid, text, parse)
         assert await _untouched(sessions, scene), _text(sent)
-        assert "キャンセル料" in _text(sent) and "お電話" in _text(sent) and PRICE not in _text(sent), _text(sent)
+        assert CANCEL_FEE_GUIDANCE in _text(sent) and PRICE not in _text(sent), _text(sent)
         assert await _asked_again(sessions, scene, kind, sent), _text(sent)
         assert await _unclear(sessions, scene) == 0
         sent, _ = await say(sessions, scene.uid, "はい", AFFIRMATIVE)
@@ -704,14 +705,14 @@ async def test_a_question_about_the_cancellation_fee_points_to_the_clinic_phone(
 
 
 @pytest.mark.asyncio
-async def test_the_cancellation_fee_question_outside_a_procedure_points_to_the_clinic_phone():
+async def test_the_cancellation_fee_question_outside_a_procedure_is_answered():
     async with clinic() as (sessions, ids):
         uid, _ = await _patient(sessions)
         await _setup(sessions)
         sent, _ = await say(sessions, uid, "キャンセル料はかかりますか？", QUESTION)
         state = await _state(sessions, uid)
 
-    assert "キャンセル料" in _text(sent) and "お電話" in _text(sent) and PRICE not in _text(sent), _text(sent)
+    assert CANCEL_FEE_GUIDANCE in _text(sent) and PRICE not in _text(sent), _text(sent)
     assert state["mode"] == "idle"
 
 

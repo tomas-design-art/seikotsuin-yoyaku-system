@@ -134,7 +134,7 @@ async def test_ikura_without_asking_the_price_gets_no_price_guidance(text, read)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text, read, about", [
-    # キャンセル料は、決まりが書かれていない事実なので、料金ページでなく医院への電話を案内する（正解 CD112）
+    # キャンセル料は、料金ページでなく、院長が決めた文で答える（正解 CD112・B8）
     ("はい、キャンセル料金はかかりますか？", {**QUESTION, "polarity": "affirmative"}, "fee"),
     ("はい、キャンセル料金はかかりますか？", QUESTION, "fee"),
     ("お願いします。料金はかかりますか？", YES, "price"),
@@ -504,6 +504,6 @@ async def test_both_ways_of_receiving_answer_a_mixed_sentence_once(route):
     assert "15:30〜16:30" in texts[0] and "上田" in texts[0], texts
     assert spans[0] == [(number, "12/23 15:00", "12/23 16:00")]
     assert spans[1] == spans[2] == spans[3] == moved, (texts, spans)
-    # キャンセル料は、医院への電話を案内する（正解 CD112）
+    # キャンセル料は、院長が決めた文で答える（正解 CD112・B8）
     assert CANCEL_FEE_GUIDANCE in texts[3] and "キャンセルしてよろしいですか" in texts[3], texts
     assert spans[4] == [], texts
