@@ -37,7 +37,18 @@ _PRICE_PATTERN = re.compile(ASKS_THE_PRICE + r"|会計|自費|保険.*(効|適�
 _RESERVATION_STATUS_PATTERN = re.compile(
     r"(?:予約.*(?:入って|して|取れて|ある)|(?:予約|次の予定).*(?:いつ|確認|どう|ある)|(?:私|自分).{0,8}予約.{0,8}(?:教えて|見せて|知りたい)|予約(?:状況|確認)|入ってん)"
 )
-_BUSINESS_HOURS_PATTERN = re.compile(r"営業|何時から|何時まで|開いて|やってい?ま|やってい?る|休診|休み|定休|祝日|診療時間")
+_BUSINESS_HOURS_PATTERN = re.compile(r"営業|何時から|何時まで|開いて|休診|休み|定休|祝日|診療時間")
+# 「やってますか」は、開いているかの質問と、「鍼もやってますか？」のような施術・サービスの有無の質問の両方に使う。
+# 有無の質問に営業時間の事実を渡すと、AI が「行っておりません」と作って答えるので、直前に物の名前があれば営業時間と読まない
+_DOING_PATTERN = re.compile(r"([^\s。．！!？?、,]*?)やって(?:い?ま|い?る)")
+_NOT_A_NAME = re.compile(
+    r"(?:です|ます|だ)が$|(?:けど|けれど|のに|ので|から|まで|より|でも|ても|なら|に|で|と|く|まだ|もう|いま|ちゃんと|いつも|通り|どおり)$"
+)
+_TIME_OR_CLINIC = re.compile(
+    r"日|時|曜|今|あした|あす|きょう|あさって|午前|午後|朝|昼|夜|夕|晩|祝|週|年|[今来先\d]\s*月|盆|正月|連休|GW|ゴールデン|クリスマス|イブ|\d$"
+    r"|院|店|ここ|そこ|そちら|受付|診療|診察",
+    re.IGNORECASE,
+)
 _AVAILABILITY_PATTERN = re.compile(r"空き|空いて|予約(?:は)?(?:できま|取れ|空)|埋まって")
 _MENU_PATTERN = re.compile(r"メニュー|コース|何分|所要|施術時間|時間は選")
 # 「います」は、人がいるかを尋ねる言葉のときだけ。「空いています」「やっています」の「います」は人の話ではない
@@ -46,6 +57,16 @@ _PRACTITIONER_PATTERN = re.compile(
     r"出勤|(?<!空いて)(?<!あいて)(?<!開いて)(?<!やって)(?<!営業して)(?<!埋まって)いますか"
     r"|いらっしゃ|担当|先生.*(休|出|やってい)|シフト"
 )
+
+
+def _asks_if_open(message: str) -> bool:
+    """「やってますか」が、院が開いているかの質問か。直前の名前が、日時・院のこと以外なら違う。"""
+    for found in _DOING_PATTERN.finditer(message):
+        before = found.group(1)
+        name = re.split(r"[はもがを]", re.sub(r"(?:なんか|とか|など|って|は|も|が|を)+$", "", before))[-1]
+        if not name or _NOT_A_NAME.search(before) or _TIME_OR_CLINIC.search(name):
+            return True
+    return False
 
 
 def classify_question(text: str) -> str | None:
@@ -59,7 +80,7 @@ def classify_question(text: str) -> str | None:
         return "practitioner_schedule"
     if _AVAILABILITY_PATTERN.search(message):
         return "availability"
-    if _BUSINESS_HOURS_PATTERN.search(message):
+    if _BUSINESS_HOURS_PATTERN.search(message) or _asks_if_open(message):
         return "business_hours"
     if _MENU_PATTERN.search(message):
         return "menu_info"

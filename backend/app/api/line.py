@@ -8998,7 +8998,7 @@ _EXPLICIT_DATE_PATTERN = re.compile(
     r"|今日|本日|明日|あした|あす|明後日|あさって|しあさって"
     r"|今週|来週|再来週|週明け|週末"
     r"|今月|来月|再来月|月末|月初"
-    r"|\d{1,2}\s*日後"
+    r"|\d{1,2}\s*日後|翌々?日|(?:次|つぎ|前)の日(?!程|時|取|にち)|あくる日|明くる日"
 )
 
 
@@ -9024,9 +9024,13 @@ def _day_said_in(text: str, parsed: dict | None) -> bool:
 _DATE_CUE_MORE = re.compile(
     r"\d{4}\s*年|(?:令和|平成|昭和|[RHSrhs])\s*\d{1,2}\s*年|\d{1,2}\s*月"
     r"|[〇一二三四五六七八九十]{1,3}\s*(?:日(?!間)|月)"
-    r"|翌日|翌々日|明々後日|明明後日|昨日|きのう|一昨日|おととい|きょう|今度|さ来週|週|連休|土日|平日|祝日|年末|年始|お盆|GW|ゴールデンウィーク"
+    r"|明々後日|明明後日|昨日|きのう|一昨日|おととい|きょう|今度|さ来週|週|連休|土日|平日|祝日|年末|年始|お盆|GW|ゴールデンウィーク"
     r"|クリスマス|(?<!ラ)イブ|大晦日|大みそか|元日|元旦|正月|三が日"
     r"|今夜|今晩|今朝|今から|いまから|今すぐ|いますぐ|これから|このあと|このまま|直近|最短|なるべく早|できるだけ早"
+    # 今の予約の日から数えた言い方。「前と同じ」「別の日時」は日のことではないので、「日」で終わるものだけ
+    r"|(?:あと|後|別|違う|ちがう|他|ほか|早い|遅い|近い)\s*の?\s*日(?!間|時|程|付|にち)|前日|数日|同日|初日"
+    r"|翌[朝晩週月年]|来年|年内|年明け|新年|休み明け|[春夏秋冬盆]休み|上旬|中旬|下旬"
+    r"|(?:成人|こども|子ども|子供|海|山|敬老|春分|秋分|文化|スポーツ|みどり|昭和)の日|記念日|誕生日|勤労感謝"
     r"|明天|今天|后天|後天|大后天|昨天|今晚|明早|明晚|星期|礼拜|禮拜|周[一二三四五六日末]|下周|下個|下个|[0-9]{1,2}\s*[号號]|当日|その日|同じ日|別の日|他の日"
     r"|\b(?:today|tomorrow|tonight|next|this|week|weekend|month|day|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
     r"|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b",
@@ -10974,6 +10978,43 @@ async def _asks_only_the_clinic_hours(db: AsyncSession, text: str, parsed: dict 
         and not _mentions_clock_time(text)
         and (mode in _CONFIRM_FORM_MODES.values() or not _mentions_explicit_date(text))
         and not (await _conditions_stated_in(db, text, parsed) - {"date"})
+    )
+
+
+async def _asks_what_is_not_decided(db: AsyncSession, text: str, parsed: dict | None) -> bool:
+    """確認・変更・取消・2択の途中に来た、答えの決まっていない質問だけの1通か（「Wi-Fiはありますか？」「鍼もやってますか？」）。
+
+    いまの確認についての問い返し（「この内容で合ってますか？」「どういう意味ですか？」）、別の日時・担当・メニューの希望、
+    予約ボードの事実か院の案内の一覧に答えのある質問は含めない。
+    """
+    parsed = parsed or {}
+    return (
+        parsed.get("intent") == "question"
+        and parsed.get("confidence") != "low"
+        and parsed.get("polarity") not in {"affirmative", "negative"}
+        and classify_question(text) is None
+        and not clinic_faq.topics_asked(text, parsed)
+        and clinic_faq.asks_beyond_the_booking(text)
+        and not _requires_human_priority(parsed, text)
+        and not _mentions_clock_time(text)
+        and not _mentions_explicit_date(text)
+        and not _has_vague_time_period(text)
+        and not _shift_request_minutes(text)
+        and not _has_change_intent(text)
+        and not _asks_to_cancel(text, parsed)
+        and not await _conditions_stated_in(db, text, parsed)
+    )
+
+
+async def _send_to_the_phone_and_reshow(
+    db: AsyncSession, *, user_id: str, reply_token: str | None, patient: Patient, mode: str | None
+) -> None:
+    """答えの決まっていない質問への返事。答えを作らずに医院への電話を案内し、今の質問・確認を出し直す（正解 B7・Q27）。"""
+    await create_notification(
+        db, "line_manual_mode", f"LINE問い合わせ対応: {patient.id}（患者へ電話をお願いする案内を送信）"
+    )
+    await _answer_and_reshow_question(
+        db, user_id=user_id, reply_token=reply_token, answer=clinic_faq.CLINIC_ANSWERS["phone"].answer, mode=mode
     )
 
 
@@ -13974,6 +14015,17 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             )
             return
 
+    # 同じ場面の、答えの決まっていない質問（「Wi-Fiはありますか？」）。質問に触れないまま確認だけを出し直さない（Q27）
+    if (
+        not _BUTTON_ANSWER.get()
+        and current_mode in {*_CONFIRM_FORM_MODES.values(), *_CHANGE_MODES, *_CANCEL_MODES}
+        and await _asks_what_is_not_decided(db, text, parsed_intent)
+    ):
+        await _send_to_the_phone_and_reshow(
+            db, user_id=user_id, reply_token=reply_token, patient=line_patient, mode=current_mode
+        )
+        return
+
     # 「1日空いてない？」の「1日」（正解 E2・E3・E5）。予約を取ろうとしている日の話の途中なら、その日のこと
     # （その日が1日なら「ついたち」、そうでなければ「一日じゅう」）。聞き返さず、その日の空きを出す。
     # 日の話をしていなければ流れから決められないので「◯/1(◯)のことでしょうか？」と聞き返す。AIの読み取りには任せない。
@@ -16521,13 +16573,8 @@ async def _handle_text_message(event: dict, db: AsyncSession):
         if (parsed_intent or {}).get("confidence") != "low":
             # 予約ボードの事実にも院の案内の一覧にも答えの無い質問（「Wi-Fiはありますか」）。答えを作らずに医院への電話を案内し、
             # 今の質問を出し直す（正解 B7・Q27）。読めなかった返事ではないので、「最初からやり直してください」と言わない
-            await create_notification(db, "line_manual_mode", f"{notification}（患者へ電話をお願いする案内を送信）")
-            await _answer_and_reshow_question(
-                db,
-                user_id=user_id,
-                reply_token=reply_token,
-                answer=clinic_faq.CLINIC_ANSWERS["phone"].answer,
-                mode=current_mode,
+            await _send_to_the_phone_and_reshow(
+                db, user_id=user_id, reply_token=reply_token, patient=line_patient, mode=current_mode
             )
             return
         await _handoff_autopilot_to_human(
@@ -18350,6 +18397,11 @@ async def _handle_entry_choice_reply(
             answer = await _compose_autopilot_reply(situation, {**facts, "patient_message": text}, parsed)
             await _answer_and_reshow_question(
                 db, user_id=user_id, reply_token=reply_token, answer=answer, mode=_ENTRY_CHOICE_MODE
+            )
+            return "replied"
+        if not has_wish and await _asks_what_is_not_decided(db, text, parsed):
+            await _send_to_the_phone_and_reshow(
+                db, user_id=user_id, reply_token=reply_token, patient=patient, mode=_ENTRY_CHOICE_MODE
             )
             return "replied"
     # AI が返信不要と読んでも、承知の一言は2択への返事。無言にせず、下で出し直す（A04・Q30）

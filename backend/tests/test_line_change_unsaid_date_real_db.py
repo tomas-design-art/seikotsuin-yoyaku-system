@@ -24,6 +24,7 @@ from tests.test_line_change_cancel_real_db import (
     send,
     tap,
 )
+from tests.test_line_clinic_faq_real_db import _in_scene, _reservations
 
 
 def _with_today(at: str = "15:00", **extra) -> dict:
@@ -112,13 +113,46 @@ def test_an_unsaid_day_is_dropped_while_changing(draft, words):
 @pytest.mark.parametrize("words", [
     "今日の15時に変更できますか？", "明日の15時に変えてください", "12/28に変更したいです", "来週に変えたいです", "金曜に変更で",
     "このあとに変更できますか？", "クリスマスに変更したいです", "イブに変えてください", "大晦日に変更できますか？", "お正月明けに変更したい",
+    # 今の予約の日から数えた言い方（「次の日」を日の言葉と数えず、AI の日付を捨てていた）
+    "次の日に変えたいです", "その次の日にしてください", "前の日に変更できますか", "前日に変えたい", "1日早くしてください", "一日後ろにずらしたい",
+    "数日後に変えたいです", "あくる日に変えてください", "翌朝に変更したいです", "翌週に変えて", "来年に変更したいです", "年明けに変えたい",
+    "休み明けに変えたい", "冬休みに変更したいです", "成人の日に変えてください", "別日に変更したい", "違う日に変えたいです", "もっと早い日に変えたい",
 ])
 def test_a_day_said_in_words_is_kept_while_changing(words):
     read = line_api.keep_unsaid_values(words, _with_today(intent="change"), {"autopilot_change_reservation_id": 1})
     assert read["date"] == now_jst().date().isoformat()
 
 
+@pytest.mark.parametrize("words", [
+    "次の予約を15時に変更したいです", "前の予約を15時に変えたい", "前と同じ15時に変更で", "この前お願いした予約を15時に変更してください",
+])
+def test_next_or_last_that_is_not_about_a_day_does_not_count_as_a_day(words):
+    """「次の予約」「前と同じ」は日のことではない。言っていない日付は、今までどおり捨てる。"""
+    read = line_api.keep_unsaid_values(words, _with_today(intent="change"), {"autopilot_change_reservation_id": 1})
+    assert read["date"] is None
+
+
 def test_a_new_booking_with_no_day_being_discussed_still_uses_the_ai_date():
     """新しい予約のはじめの「15時に行けますか？」は、今までどおり AI の読みを使う（変更のときだけの決めごと）。"""
     read = line_api.keep_unsaid_values("15時に行けますか？", _with_today(), {})
     assert read["date"] == now_jst().date().isoformat()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["やっぱり翌日でお願いします", "やっぱり次の日でお願いします", "その次の日にできますか？", "前の日に変えてください"])
+@pytest.mark.parametrize("scene, intent", [("booking", "new"), ("usual", "new"), ("change_confirm", "change")])
+async def test_the_next_day_said_at_a_confirmation_moves_to_that_day(scene, intent, words):
+    """確認の途中の「翌日で」「次の日で」。前の日のまま確認を出し直すと、「はい」で違う日の話が進む（正解 D8・D13）。
+
+    「いつもの内容でよろしいですか」の確認には日付が出ないので、患者は日が変わっていないことに気づけない。
+    """
+    async with clinic() as (sessions, ids):
+        uid, patient_id, _ = await _in_scene(sessions, ids, scene)
+        sent = await send(sessions, uid, words, {"intent": intent, "date": _day(10).isoformat()})
+        if scene == "usual":
+            assert (await _state(sessions, uid))["draft"]["date"] == _day(10).isoformat()
+            return
+        await send(sessions, uid, "はい", YES)
+        days = [r.start_time.astimezone(JST).date() for r in await _reservations(sessions, patient_id)]
+
+    assert days == [_day(10)], sent
