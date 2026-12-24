@@ -17,6 +17,7 @@ _FEATURE_LABELS = {
     "hotpepper_poll": "HotPepperメール取得",
     "hotpepper_poll_job": "HotPepperポーリングジョブ",
     "startup_db_check": "起動時DB接続",
+    "line_reply": "LINEの返事の送信",
     "general": "システム全般",
 }
 
@@ -24,6 +25,7 @@ _FIRST_ACTIONS = {
     "hotpepper_poll": "iCloud資格情報・IMAP接続・MAIL_PROVIDER設定を確認してください。",
     "hotpepper_poll_job": "バックエンドログで例外スタックを確認し、ジョブを再起動してください。",
     "startup_db_check": "DBコンテナ起動状態とDATABASE_URLのホスト名を確認してください。",
+    "line_reply": "画面の通知で患者番号を確認して連絡し、LINEの送信上限と障害情報を確認してください。",
     "general": "直近のバックエンドログを確認し、再起動後に再発有無を確認してください。",
 }
 

@@ -21,9 +21,9 @@ class LineAutopilotLog(Base):
     # 患者が消えても記録は残すので、外部キーにはしない
     patient_id = Column(Integer, nullable=True, index=True)
     webhook_event_id = Column(String(64), nullable=True)
-    # text / postback
+    # text / postback。文字でない受信は LINE の種類（image / sticker など）
     event_type = Column(String(20), nullable=False)
-    # 患者が送った文。ボタンなら postback の data
+    # 患者が送った文。ボタンなら postback の data。文字でない受信は空
     received_text = Column(Text, nullable=True)
     mode_before = Column(String(50), nullable=True)
     mode_after = Column(String(50), nullable=True)

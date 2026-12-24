@@ -826,6 +826,8 @@ async def test_autopilot_cancel_confirmation_accepts_casual_affirmative():
     cancelled_reservation = SimpleNamespace(
         id=91,
         start_time=datetime(2026, 9, 4, 17, 0, tzinfo=JST),
+        end_time=datetime(2026, 9, 4, 18, 0, tzinfo=JST),
+        practitioner_id=1,
     )
     event = {
         "replyToken": "reply-token",
@@ -833,8 +835,14 @@ async def test_autopilot_cancel_confirmation_accepts_casual_affirmative():
         "message": {"type": "text", "text": "うん！"},
     }
     db = AsyncMock()
+    db.get = AsyncMock(
+        side_effect=lambda model, _id: SimpleNamespace(name="見本 上田") if model.__name__ == "Practitioner" else None
+    )
 
-    with patch("app.api.line.settings.line_autopilot_enabled", True), patch(
+    # 確認の返事が別の予約を指していないかを見るため、これからの予約も読む（正解 Q35）
+    with patch("app.api.line._find_upcoming_reservations", new=AsyncMock(return_value=[cancelled_reservation])), patch("app.api.line.held_slot", new=AsyncMock(return_value=None)), patch("app.api.line.ensure_not_stopped", new=AsyncMock()), patch.multiple("app.api.line", ensure_not_hotpepper=AsyncMock(), ensure_still_own=AsyncMock(), _stop_if_handed_over=AsyncMock(return_value=False)), patch(
+        "app.api.line.settings.line_autopilot_enabled", True
+    ), patch(
         "app.api.line.get_user_state",
         new=AsyncMock(return_value={"mode": "autopilot_cancel_confirm", "draft": {"autopilot_cancel_reservation_id": 91}, "request_id": None}),
     ), patch("app.api.line.get_user_mode", new=AsyncMock(return_value="autopilot_cancel_confirm")), patch(
@@ -857,8 +865,8 @@ async def test_autopilot_cancel_confirmation_accepts_casual_affirmative():
     assert mock_notification.await_args.args[1] == "reservation_cancelled"
     assert mock_notification.await_args.args[3] == 91
     cancel_context = mock_compose.await_args.args[1]
-    assert cancel_context["date"] == "2026/09/04"
-    assert cancel_context["start"] == "17:00"
+    # 取り消した予約の事実は、確認の文と同じ並びの1行で渡す（Claude Code が決めたこと 2026-12-23。根拠は E6・D13・D8）
+    assert cancel_context["done_line"] == "9/4(金) 17:00〜18:00（60分・担当: 見本 上田）"
     assert mock_reply.await_args.args[1]
 
 
@@ -878,6 +886,8 @@ async def test_cancel_confirmation_survives_recent_booking_no_reply_shortcut():
     cancelled_reservation = SimpleNamespace(
         id=2518,
         start_time=datetime(2026, 9, 4, 16, 0, tzinfo=JST),
+        end_time=datetime(2026, 9, 4, 17, 0, tzinfo=JST),
+        practitioner_id=None,
     )
     event = {
         # is_duplicate_message は (user_id, 本文) をプロセス内dictへ8秒残すため、
@@ -911,7 +921,10 @@ async def test_cancel_confirmation_survives_recent_booking_no_reply_shortcut():
     }
     db = AsyncMock()
 
-    with patch("app.api.line.settings.line_autopilot_enabled", True), patch(
+    # 確認の返事が別の予約を指していないかを見るため、これからの予約も読む（正解 Q35）
+    with patch("app.api.line._find_upcoming_reservations", new=AsyncMock(return_value=[cancelled_reservation])), patch("app.api.line.held_slot", new=AsyncMock(return_value=None)), patch("app.api.line.ensure_not_stopped", new=AsyncMock()), patch.multiple("app.api.line", ensure_not_hotpepper=AsyncMock(), ensure_still_own=AsyncMock(), _stop_if_handed_over=AsyncMock(return_value=False)), patch(
+        "app.api.line.settings.line_autopilot_enabled", True
+    ), patch(
         "app.api.line.get_user_state", new=AsyncMock(return_value=state)
     ), patch("app.api.line.get_user_mode", new=AsyncMock(return_value="autopilot_cancel_confirm")), patch(
         "app.api.line._get_line_display_name", new=AsyncMock(return_value="時田")
@@ -950,6 +963,7 @@ async def test_autopilot_change_proposes_slot_before_rescheduling():
     reservation = SimpleNamespace(
         id=91,
         practitioner_id=3,
+        menu_id=None,
         start_time=datetime(2026, 8, 13, 10, 0, tzinfo=JST),
         end_time=datetime(2026, 8, 13, 11, 0, tzinfo=JST),
     )
@@ -958,7 +972,10 @@ async def test_autopilot_change_proposes_slot_before_rescheduling():
     end_dt = datetime(2026, 8, 14, 15, 0, tzinfo=JST)
     db = AsyncMock()
 
-    with patch("app.api.line.find_best_practitioner", new=AsyncMock(return_value=(practitioner, start_dt, end_dt, 0, 0))), patch(
+    # 変更で頼まれた内容（services/change_draft.py）を下書きから読むので、会話の状態も渡す
+    with patch("app.api.line.get_user_state", new=AsyncMock(return_value={"draft": {}})), patch(
+        "app.api.line.find_best_practitioner_for_line", new=AsyncMock(return_value=(practitioner, start_dt, end_dt, 0, 0))
+    ), patch(
         "app.api.line.merge_user_draft", new=AsyncMock()
     ) as mock_merge, patch("app.api.line.set_user_mode", new=AsyncMock()) as mock_set_mode, patch(
         "app.api.line.reply_text_with_quick_reply", new=AsyncMock()
@@ -993,6 +1010,8 @@ async def test_autopilot_change_selected_candidate_is_not_researched_or_remapped
 
     reservation = SimpleNamespace(
         id=91,
+        menu_id=None,
+        practitioner_id=3,
         start_time=datetime(2026, 8, 24, 10, 0, tzinfo=JST),
         end_time=datetime(2026, 8, 24, 11, 0, tzinfo=JST),
     )
@@ -1006,7 +1025,10 @@ async def test_autopilot_change_selected_candidate_is_not_researched_or_remapped
     db = AsyncMock()
     db.get = AsyncMock(return_value=practitioner)
 
-    with patch("app.api.line.find_best_practitioner", new=AsyncMock()) as mock_find, patch(
+    # 変更で頼まれた内容（services/change_draft.py）を下書きから読むので、会話の状態も渡す
+    with patch("app.api.line.get_user_state", new=AsyncMock(return_value={"draft": {}})), patch(
+        "app.api.line.find_best_practitioner_for_line", new=AsyncMock()
+    ) as mock_find, patch(
         "app.api.line.merge_user_draft", new=AsyncMock()
     ) as mock_merge, patch("app.api.line.set_user_mode", new=AsyncMock()), patch(
         "app.api.line.reply_text_with_quick_reply", new=AsyncMock()
@@ -1045,7 +1067,8 @@ async def test_autopilot_cancel_failure_replies_and_keeps_confirmation_active():
     }
     db = AsyncMock()
 
-    with patch("app.api.line._extract_requested_practitioner", new=AsyncMock(return_value=None)), patch("app.api.line._resolve_booking_defaults", new=AsyncMock(return_value={})), patch("app.api.line.settings.line_autopilot_enabled", True), patch(
+    # 確認の返事が別の予約を指していないかを見るため、これからの予約も読む（正解 Q35）
+    with patch("app.api.line._find_upcoming_reservations", new=AsyncMock(return_value=[])), patch("app.api.line.held_slot", new=AsyncMock(return_value=None)), patch("app.api.line.ensure_not_stopped", new=AsyncMock()), patch.multiple("app.api.line", ensure_not_hotpepper=AsyncMock(), ensure_still_own=AsyncMock(), _stop_if_handed_over=AsyncMock(return_value=False)), patch("app.api.line._extract_requested_practitioner", new=AsyncMock(return_value=None)), patch("app.api.line._resolve_booking_defaults", new=AsyncMock(return_value={})), patch("app.api.line.settings.line_autopilot_enabled", True), patch(
         "app.api.line.get_user_state",
         new=AsyncMock(return_value={"mode": "autopilot_cancel_confirm", "draft": {"autopilot_cancel_reservation_id": 91}, "request_id": None}),
     ), patch("app.api.line.get_user_mode", new=AsyncMock(return_value="autopilot_cancel_confirm")), patch(
@@ -1089,6 +1112,9 @@ async def test_autopilot_change_without_details_asks_what_to_change_and_keeps_co
     ), patch("app.api.line._find_line_patient", new=AsyncMock(return_value=patient)), patch(
         "app.api.line._get_latest_reservation_for_line_user", new=AsyncMock(return_value=None)
     ), patch("app.api.line._find_change_target_reservation", new=AsyncMock(return_value=reservation)), patch(
+        # 予約が1件も無い人は電話の案内になる（正解 Q09）ので、今ある予約の数を先に見る
+        "app.api.line._find_upcoming_reservations", new=AsyncMock(return_value=[reservation])
+    ), patch(
         "app.api.line.parse_line_message", new=AsyncMock(return_value={"date": None, "time": None})
     ), patch("app.api.line.create_notification", new=AsyncMock()), patch(
         "app.api.line.merge_user_draft", new=AsyncMock()
@@ -1116,6 +1142,9 @@ async def test_autopilot_change_date_only_offers_and_persists_real_slots():
     patient = SimpleNamespace(id=7, name="時田信", line_autopilot_enabled=True)
     reservation = SimpleNamespace(
         id=91,
+        patient_id=7,
+        status="CONFIRMED",
+        menu_id=None,
         practitioner_id=3,
         start_time=datetime(2026, 8, 24, 10, 0, tzinfo=JST),
         end_time=datetime(2026, 8, 24, 11, 0, tzinfo=JST),
@@ -1139,7 +1168,7 @@ async def test_autopilot_change_date_only_offers_and_persists_real_slots():
     db = AsyncMock()
     db.get = AsyncMock(side_effect=lambda model, _id: reservation if model.__name__ == "Reservation" else SimpleNamespace(id=3, name="時田"))
 
-    with patch("app.api.line.settings.line_autopilot_enabled", True), patch(
+    with patch("app.api.line._stop_if_handed_over", new=AsyncMock(return_value=False)), patch("app.api.line.settings.line_autopilot_enabled", True), patch(
         "app.api.line.set_user_mode", new=AsyncMock()
     ), patch("app.api.line.reply_text_with_quick_reply", new=AsyncMock()), patch(
         "app.api.line.get_user_state",
@@ -1211,6 +1240,8 @@ async def test_autopilot_setup_keyword_starts_identity_flow_only():
 
     db = AsyncMock()
     with patch("app.api.line.reset_user_conversation", new=AsyncMock()) as mock_reset, patch(
+        "app.api.line.set_context_value", new=AsyncMock()
+    ), patch(
         "app.api.line.reply_text_with_quick_reply", new=AsyncMock()
     ) as mock_reply:
         handled = await _handle_autopilot_setup_message(
@@ -1232,12 +1263,20 @@ async def test_autopilot_setup_keyword_starts_identity_flow_only():
     assert "COCO整骨院" in mock_reply.await_args.args[1]
 
 
+def _db_without_rows() -> AsyncMock:
+    """担当とメニューの名前を読みに行っても空で返る、見せかけの DB（本人確認の入力は、希望が混ざっていないかを名前で確かめる）。"""
+    db = AsyncMock()
+    db.execute = _EmptyDB().execute
+    return db
+
+
 @pytest.mark.asyncio
 async def test_autopilot_setup_uses_unique_phone_before_reading_birth():
     from app.api.line import _handle_autopilot_setup_message
+    from app.models.patient import Patient
 
-    db = AsyncMock()
-    patient = SimpleNamespace(id=7, name="斉藤花子")
+    db = _db_without_rows()
+    patient = Patient(id=7, name="斉藤花子")
     with patch("app.api.line.merge_user_draft", new=AsyncMock()), patch(
         "app.api.line.find_unique_patient_by_phone", new=AsyncMock(return_value=patient)
     ) as mock_find_phone, patch(
@@ -1254,14 +1293,14 @@ async def test_autopilot_setup_uses_unique_phone_before_reading_birth():
 
     assert handled is True
     mock_find_phone.assert_awaited_once_with(db, "09012345678")
-    mock_complete.assert_awaited_once_with(db, "U-setup", "reply-token", patient)
+    mock_complete.assert_awaited_once_with(db, "U-setup", "reply-token", patient, replay_wish=True)
 
 
 @pytest.mark.asyncio
 async def test_autopilot_setup_asks_reading_and_birth_when_phone_is_not_unique():
     from app.api.line import _handle_autopilot_setup_message
 
-    db = AsyncMock()
+    db = _db_without_rows()
     with patch("app.api.line.merge_user_draft", new=AsyncMock()), patch(
         "app.api.line.find_unique_patient_by_phone", new=AsyncMock(return_value=None)
     ), patch("app.api.line.set_user_mode", new=AsyncMock()) as mock_set_mode, patch(
@@ -1327,7 +1366,8 @@ async def test_autopilot_natural_booking_message_restarts_from_manual_mode():
     }
     db = AsyncMock()
 
-    with patch("app.api.line._extract_requested_practitioner", new=AsyncMock(return_value=None)), patch("app.api.line._resolve_booking_defaults", new=AsyncMock(return_value={})), patch("app.api.line.settings.line_autopilot_enabled", True), patch(
+    # これからの予約があるかを読む所が増えた（予約がある人には新しい予約か変更かを聞く＝正解 Q19・Q21）。ここは予約が無い人の話
+    with patch("app.api.line._find_upcoming_reservations", new=AsyncMock(return_value=[])), patch("app.api.line._extract_requested_practitioner", new=AsyncMock(return_value=None)), patch("app.api.line._resolve_booking_defaults", new=AsyncMock(return_value={})), patch("app.api.line.settings.line_autopilot_enabled", True), patch(
         "app.api.line.get_user_state", new=AsyncMock(return_value={"mode": "manual", "draft": {}, "request_id": None})
     ), patch("app.api.line._get_line_display_name", new=AsyncMock(return_value="時田")), patch(
         "app.api.line._find_line_patient", new=AsyncMock(return_value=patient)
@@ -1427,13 +1467,14 @@ async def test_repeated_autopilot_prompt_keeps_the_llm_conversation_active():
     assert mock_compose.await_args.args[0] == "reconfirm_yes_no"
 
 
-def test_autopilot_conversation_expires_after_one_hour():
+def test_autopilot_conversation_is_kept_for_the_day_and_expires_on_the_next_day():
+    """途中の会話はその日のうちだけ残す（Q43・オーナー 2026-12-19）。2026-08-15 の「1時間で捨てる」から書き直した。"""
     from app.api.line import _conversation_is_expired
     from app.utils.datetime_jst import JST
 
     now = datetime(2026, 8, 15, 12, 0, tzinfo=JST)
-    active = {"mode": "waiting_datetime", "last_activity_at": (now - timedelta(minutes=59)).isoformat()}
-    expired = {"mode": "waiting_datetime", "last_activity_at": (now - timedelta(hours=1)).isoformat()}
+    active = {"mode": "waiting_datetime", "last_activity_at": (now - timedelta(hours=11)).isoformat()}
+    expired = {"mode": "waiting_datetime", "last_activity_at": (now - timedelta(hours=13)).isoformat()}
     idle = {"mode": "idle", "last_activity_at": (now - timedelta(days=1)).isoformat()}
 
     assert not _conversation_is_expired(active, now)
@@ -1526,11 +1567,12 @@ async def test_setup_natural_language_retry_restarts_identity_without_registrati
 
 @pytest.mark.asyncio
 async def test_expired_booking_resets_before_processing_new_message():
+    """前の日の下書きは、次の1通を読む前に捨てる（Q43。以前は同じ日の2時間前で確かめていた）。"""
     from app.api.line import _handle_text_message
     from app.utils.datetime_jst import JST
 
     patient = SimpleNamespace(id=7, name="時田信", line_autopilot_enabled=True)
-    old = datetime(2026, 8, 15, 10, 0, tzinfo=JST)
+    old = datetime(2026, 8, 14, 22, 0, tzinfo=JST)
     event = {
         "replyToken": "reply-token",
         "source": {"userId": "U-autopilot"},
@@ -1576,12 +1618,16 @@ async def test_llm_abandonment_resets_unconfirmed_booking_without_cancelling_res
         "app.api.line.classify_conversation_control",
         new=AsyncMock(return_value={"action": "abandon_booking", "confidence": "high"}),
     ), patch("app.api.line.reset_user_conversation", new=AsyncMock()) as mock_reset, patch(
-        "app.api.line._compose_autopilot_reply", new=AsyncMock(return_value="またお待ちしております")
-    ), patch("app.api.line.reply_to_line", new=AsyncMock()), patch(
+        # 今ある予約が残っていること（無ければ、またご連絡いただく旨）を必ず伝える（正解 CD15・Q08）
+        "app.api.line._find_upcoming_reservations", new=AsyncMock(return_value=[])
+    ), patch(
+        "app.api.line._polished_from_plan", new=AsyncMock(side_effect=lambda plan: plan.render())
+    ), patch("app.api.line.reply_to_line", new=AsyncMock()) as mock_reply, patch(
         "app.api.line.transition_status", new=AsyncMock()
     ) as mock_cancel, patch("app.api.line.create_reservation", new=AsyncMock()) as mock_create:
         await _handle_text_message(event, db)
 
+    assert "またご連絡ください" in mock_reply.await_args.args[1]
     mock_reset.assert_awaited_once_with(db, "U-autopilot", reason="booking_abandoned")
     mock_cancel.assert_not_awaited()
     mock_create.assert_not_awaited()
@@ -1714,6 +1760,8 @@ async def test_composer_api_failure_uses_template_and_notifies_admin():
 @pytest.mark.asyncio
 async def test_autopilot_waiting_menu_uses_usual_and_date_without_button():
     from app.api.line import _handle_text_message
+    from app.utils.datetime_jst import JST
+    from tests.test_line_time_date_real_db import _received_at
 
     patient = SimpleNamespace(id=7, name="時田信", line_autopilot_enabled=True)
     menu = SimpleNamespace(id=5, name="マッスルセラピー", duration_minutes=60, max_duration_minutes=60, is_duration_variable=False)
@@ -1749,7 +1797,9 @@ async def test_autopilot_waiting_menu_uses_usual_and_date_without_button():
     ), patch(
         "app.api.line._compose_autopilot_reply", new=AsyncMock(return_value="8/16ですね。何時ごろがよろしいですか？")
     ), patch("app.api.line.reply_to_line", new=AsyncMock()) as mock_reply:
-        await _handle_text_message(event, AsyncMock())
+        # 過ぎた日は希望の日にしない（正解 D20 は受け取った日から先だけ）ので、「明日」が 8/16 になる日に受け取る
+        with _received_at(datetime(2026, 8, 15, 10, 0, tzinfo=JST)):
+            await _handle_text_message(event, AsyncMock())
 
     update = next(call.args[2] for call in mock_merge.await_args_list if call.args[2].get("date"))
     assert update["menu_name"] == menu.name
@@ -1872,7 +1922,7 @@ async def test_autopilot_full_natural_message_is_repeated_back_before_booking():
         stack.enter_context(patch("app.api.line.merge_user_draft", new=AsyncMock(return_value=merged)))
         stack.enter_context(patch("app.api.line._resolve_menu", new=AsyncMock(return_value=menu)))
         stack.enter_context(patch("app.api.line._extract_requested_practitioner", new=AsyncMock(return_value=None)))
-        stack.enter_context(patch("app.api.line.find_best_practitioner", new=AsyncMock(return_value=(practitioner, start, end, 0, 0))))
+        stack.enter_context(patch("app.api.line.find_best_practitioner_for_line", new=AsyncMock(return_value=(practitioner, start, end, 0, 0))))
         stack.enter_context(patch("app.api.line.create_pending_request", new=AsyncMock(return_value="rid-natural")))
         stack.enter_context(patch("app.api.line.update_request", new=AsyncMock()))
         mock_create = stack.enter_context(patch("app.api.line.create_reservation", new=AsyncMock(return_value={"id": 777, "status": "CONFIRMED"})))
@@ -2007,7 +2057,9 @@ async def test_autopilot_reservation_status_question_uses_db_facts_before_handof
     }
     state = {"mode": "idle", "draft": {}, "request_id": None, "context_data": {}}
 
-    with patch("app.api.line.settings.line_autopilot_enabled", True), patch(
+    # 直前のテストの文が束ねられて混ざらないよう、まとめ読みは使わない
+    # これからの予約があるかを読む所が増えた（正解 Q19・Q21）。予約の事実は、下の facts で答える
+    with patch("app.api.line._find_upcoming_reservations", new=AsyncMock(return_value=[])), patch("app.api.line.merge_debounced_message", new=lambda _uid, text, *_rest: text), patch("app.api.line.settings.line_autopilot_enabled", True), patch(
         "app.api.line.get_user_state", new=AsyncMock(return_value=state)
     ), patch("app.api.line.get_user_mode", new=AsyncMock(return_value="idle")), patch(
         "app.api.line._get_line_display_name", new=AsyncMock(return_value="時田")
@@ -2050,7 +2102,8 @@ async def test_autopilot_urgent_availability_question_asks_to_call_the_clinic():
     }
     state = {"mode": "idle", "draft": {}, "request_id": None, "context_data": {}}
 
-    with patch("app.api.line.settings.line_autopilot_enabled", True), patch(
+    # 直前のテストの文が束ねられて混ざらないよう、まとめ読みは使わない
+    with patch("app.api.line.merge_debounced_message", new=lambda _uid, text, *_rest: text), patch("app.api.line.settings.line_autopilot_enabled", True), patch(
         "app.api.line.get_user_state", new=AsyncMock(return_value=state)
     ), patch("app.api.line.get_user_mode", new=AsyncMock(return_value="idle")), patch(
         "app.api.line._get_line_display_name", new=AsyncMock(return_value="時田")
@@ -2095,11 +2148,12 @@ async def test_composer_falls_back_when_unsupported_claim_repeats():
     with patch("app.config.settings.gemini_api_key", "test-key"), patch(
         "httpx.AsyncClient", return_value=client_context
     ), patch("app.services.line_composer._notify_fallback", new=AsyncMock()) as mock_notify:
-        actual = await compose_reply("handoff_to_human", context)
+        # 「担当者からご案内します」の場面は無くした（正解 A10・I3）ので、今ある場面で同じことを確かめる
+        actual = await compose_reply("parse_failed", context)
 
-    assert actual == _fallback("handoff_to_human", context)
+    assert actual == _fallback("parse_failed", context)
     assert client.post.await_count == 2
-    mock_notify.assert_awaited_once_with("handoff_to_human", "unsupported_claim")
+    mock_notify.assert_awaited_once_with("parse_failed", "unsupported_claim")
 
 
 @pytest.mark.asyncio
@@ -2177,8 +2231,8 @@ async def test_autopilot_negotiation_reoffers_earlier_shorter_slot_without_hando
     assert offered_context["duration_minutes"] == 35
     assert offered_context["duration_shortened"] is True
     assert offered_context["alternatives"][0]["start"] == "11:15"
-    # 提示済み最早(13:00)より前だけを探す
-    assert search.await_args.kwargs["window_end_min"] == 13 * 60 + 35
+    # 提示済み最早(13:00)より前だけを探す。13:00 そのものは断られた候補なので、くり返さない（正解 Q20・Q39）
+    assert search.await_args.kwargs["window_end_min"] == 13 * 60 - 1 + 35
     assert search.await_args.args[3] == 35
     # 再提示した候補には、それを指すボタンが付く
     mock_reply.assert_awaited_once()
@@ -2256,6 +2310,8 @@ async def test_autopilot_business_hours_question_answers_from_database():
     with ExitStack() as stack:
         stack.enter_context(patch("app.api.line.settings.line_autopilot_enabled", True))
         stack.enter_context(patch("app.api.line.get_user_state", new=AsyncMock(return_value={"mode": "idle", "draft": {}, "request_id": None})))
+        # これからの予約があるかを読む所が増えた（予約がある人には新しい予約か変更かを聞く＝正解 Q19・Q21）。ここは予約が無い人の話
+        stack.enter_context(patch("app.api.line._find_upcoming_reservations", new=AsyncMock(return_value=[])))
         stack.enter_context(patch("app.api.line.get_user_mode", new=AsyncMock(return_value="idle")))
         stack.enter_context(patch("app.api.line._get_line_display_name", new=AsyncMock(return_value="時田")))
         stack.enter_context(patch("app.api.line._find_line_patient", new=AsyncMock(return_value=patient)))
@@ -2971,7 +3027,7 @@ async def test_autopilot_explicit_new_date_still_moves_the_day():
 
 @pytest.mark.asyncio
 async def test_webhook_failure_notifies_admin_and_replies_to_patient():
-    """例外で無言にしない。管理者へ原因を流し、患者には引き継ぎを返す。
+    """例外で無言にしない。管理者へ原因を流し、患者には医院への電話を案内する（スタッフ待ちの文にしない・正解 A10・I3）。
     謝罪を返すのは、返事をする相手（自動予約の人）と決まった1通だけ（正解 A8。
     自動予約でない人に送らないことは tests/test_line_non_autopilot_silent_real_db.py が見る）。"""
     from app.api.line import _ANSWERING_THIS_EVENT, _notify_webhook_failure
@@ -2989,7 +3045,8 @@ async def test_webhook_failure_notifies_admin_and_replies_to_patient():
     assert mock_push.await_args.args[0] == "U-admin"
     assert "ValueError: boom" in mock_push.await_args.args[1]
     assert mock_reply.await_args.args[0] == "reply-token"
-    assert "担当者" in mock_reply.await_args.args[1]
+    assert "医院に直接お電話ください" in mock_reply.await_args.args[1]
+    assert "担当者" not in mock_reply.await_args.args[1]
 
 
 # ── 変更対象の特定と「変更」の語のぶつかり ──
@@ -3181,6 +3238,7 @@ async def test_autopilot_rollout_uses_existing_patient_flag_for_messages_and_pos
 
     autopilot_message = {"type": "message", "source": {"userId": "U-autopilot"}}
     autopilot_postback = {"type": "postback", "source": {"userId": "U-autopilot"}}
+    stopped_message = {"type": "message", "source": {"userId": "U-stopped"}}  # スタッフが自動の返事を止めた人（A12）
     legacy_message = {"type": "message", "source": {"userId": "U-legacy"}}
     admin_postback = {"type": "postback", "source": {"userId": "U-admin"}}
     setup_message = {
@@ -3192,23 +3250,24 @@ async def test_autopilot_rollout_uses_existing_patient_flag_for_messages_and_pos
     events = [
         autopilot_message,
         autopilot_postback,
+        stopped_message,
         legacy_message,
         admin_postback,
         setup_message,
         no_user_event,
     ]
     query_result = Mock()
-    query_result.scalars.return_value.all.return_value = ["U-autopilot"]
+    query_result.scalars.return_value.all.return_value = ["U-autopilot", "U-stopped"]
     db = AsyncMock()
     db.execute.return_value = query_result
 
     with patch("app.api.line.settings.line_inbox_rollout", "autopilot", create=True), patch(
         "app.api.line.settings.line_autopilot_enabled", True
-    ):
+    ), patch("app.api.line.stopped_line_ids", new=AsyncMock(return_value={"U-stopped"})):
         queued, legacy = await line_module._partition_line_events(events, db)
 
     assert queued == [autopilot_message, autopilot_postback]
-    assert legacy == [legacy_message, admin_postback, setup_message, no_user_event]
+    assert legacy == [stopped_message, legacy_message, admin_postback, setup_message, no_user_event]
     db.execute.assert_awaited_once()
 
 
@@ -3483,7 +3542,7 @@ async def test_pending_event_worker_sets_and_clears_reply_context():
         "app.api.line.async_session", side_effect=SessionContext
     ), patch(
         "app.api.line.claim_pending_events", new=AsyncMock(return_value=[record])
-    ), patch("app.api.line._dispatch_line_event", new=AsyncMock(side_effect=assert_worker_context)), patch(
+    ), patch("app.api.line.give_up_exhausted_events", new=AsyncMock(return_value=[])), patch("app.api.line._dispatch_line_event", new=AsyncMock(side_effect=assert_worker_context)), patch(
         "app.api.line.mark_event_done", new=AsyncMock()
     ):
         assert await line_module.process_pending_line_events() == 1
@@ -3668,7 +3727,7 @@ async def test_identity_setup_keeps_the_name_and_asks_only_for_the_phone():
     """本人確認も予約と同じスロット。埋まった箱は残し、足りない箱だけ聞く。"""
     from app.api.line import _handle_autopilot_setup_message
 
-    db = AsyncMock()
+    db = _db_without_rows()
     with patch(
         "app.api.line.classify_conversation_control", new=AsyncMock(return_value={})
     ), patch("app.api.line.merge_user_draft", new=AsyncMock()) as mock_merge, patch(
@@ -3897,8 +3956,8 @@ def test_cancel_target_selection_understands_both_number_and_datetime():
 
 
 @pytest.mark.asyncio
-async def test_both_on_the_cancel_list_confirms_one_at_a_time():
-    """一覧への「両方」を新規予約に化けさせず、1件ずつ確認へ進める。"""
+async def test_both_on_the_cancel_list_is_confirmed_at_once():
+    """一覧への「両方」を新規予約に化けさせず、1回の確認にまとめる（オーナーの判断 Q04・CD62。以前は1件ずつ）。"""
     from app.api.line import _handle_text_message
 
     patient = SimpleNamespace(id=7, name="時田信", line_autopilot_enabled=True)
@@ -3934,20 +3993,19 @@ async def test_both_on_the_cancel_list_confirms_one_at_a_time():
     ) as mock_reply:
         await _handle_text_message(event, AsyncMock())
 
-    # 1件目の確認へ進み、残りは待たせる
+    # 2件とも見せて、1回の確認へ進む
     assert mock_set_mode.await_args.args[2] == "autopilot_cancel_confirm"
     draft = mock_merge.await_args.args[2]
     assert draft["autopilot_cancel_reservation_id"] == 2535
-    assert draft["autopilot_cancel_queue"] == [2536]
+    assert draft["autopilot_cancel_asked"]["others"] == [[2536, "2026/09/06 11:30"]]
     # 確認文は固定。取り違えると戻せないのでLLMに書かせない
     message = mock_reply.await_args.args[1]
-    assert "2026/09/05 15:00" in message
+    assert "2026/09/05 15:00" in message and "2026/09/06 11:30" in message
     assert "はい / いいえ" in message
-    assert "残り1件" in message
-    # 答えはボタンで受ける（文面が変わっても意味が反転しない）
+    # 答えはボタンで受ける（文面が変わっても意味が反転しない）。どの予約への答えかの印も入れる（Q35）
     assert [item["action"]["data"] for item in mock_reply.await_args.args[2]] == [
-        "action=confirm&form=cancel&answer=yes",
-        "action=confirm&form=cancel&answer=no",
+        "action=confirm&form=cancel&answer=yes&rid=2535-2536",
+        "action=confirm&form=cancel&answer=no&rid=2535-2536",
     ]
 
 
@@ -4149,7 +4207,10 @@ async def test_slots_keep_accumulating_after_candidates_are_offered():
         "app.api.line.set_user_mode", new=AsyncMock()
     ), patch("app.api.line._reply_with_loop_guard", new=AsyncMock()), patch(
         "app.api.line._compose_autopilot_reply", new=AsyncMock(return_value="承知しました。")
-    ), patch("app.api.line.reply_to_line", new=AsyncMock()):
+    ), patch("app.api.line.reply_to_line", new=AsyncMock()), patch(
+        # メニューの上限（表を読む）は、本物の表を使う test_line_over_limit_minutes_real_db.py で確かめる
+        "app.api.line._longest_minutes_for_menu", new=AsyncMock(return_value=None)
+    ):
         await _handle_text_message(event, AsyncMock())
 
     written = [call.args[2] for call in mock_merge.await_args_list if len(call.args) > 2]
@@ -4553,6 +4614,7 @@ async def _fill_practitioner_box(mode: str, intent: str, user_id: str) -> list[d
         "reply_text_with_quick_reply": None,
         "create_notification": None,
         "_handoff_autopilot_to_human": None,
+        "_find_upcoming_reservations": [],  # 担当の言葉だけの文は、予約がある人には2択で聞く（正解 Q19・Q21）。ここは予約が無い人の話
         "_reply_with_loop_guard": False,
     }
     with ExitStack() as stack:
@@ -4560,7 +4622,7 @@ async def _fill_practitioner_box(mode: str, intent: str, user_id: str) -> list[d
         for name, value in patched.items():
             stack.enter_context(patch(f"app.api.line.{name}", new=AsyncMock(return_value=value)))
         stack.enter_context(
-            patch("app.api.line.find_best_practitioner", new=AsyncMock(return_value=(None, None, None, 0, 0)))
+            patch("app.api.line.find_best_practitioner_for_line", new=AsyncMock(return_value=(None, None, None, 0, 0)))
         )
         stack.enter_context(patch("app.api.line.merge_user_draft", new=fake_merge))
         try:
@@ -4678,6 +4740,10 @@ async def test_a_button_from_an_older_offer_is_not_applied():
     ("90分", 90),
     ("60", 60),
     ("30分", 30),
+    # 「○時間」も患者さんが言った長さ。以前は「1時間30分」を30分と読み、「1時間で」は読まなかった（ERRORS.md 2026-09-08・正解 Q11）
+    ("1時間で", 60),
+    ("1時間半で", 90),
+    ("1時間30分でお願いします", 90),
 ])
 def test_a_stated_treatment_length_is_kept(text, expected):
     from app.api.line import _extract_duration_minutes
@@ -4691,7 +4757,7 @@ def test_a_stated_treatment_length_is_kept(text, expected):
     "10時30分に予約",  # 時刻の一部。以前は 30分 として拾っていた
     "5分",          # 施術時間としてありえない
     "300分",
-    "1時間で",
+    "1時間しか寝てなくて",  # 施術時間の希望ではない
 ])
 def test_a_number_that_is_not_a_treatment_length_is_ignored(text):
     from app.api.line import _extract_duration_minutes
@@ -4782,6 +4848,8 @@ async def test_the_real_conversation_fills_the_boxes_and_books_what_was_shown():
     """
     from app.api.line import _handle_text_message, _handle_pick_postback
     from app.services import offered_slots
+    from app.utils.datetime_jst import JST
+    from tests.test_line_time_date_real_db import _received_at
 
     patient = SimpleNamespace(id=7, name="時田信", line_autopilot_enabled=True)
     menu = SimpleNamespace(
@@ -4843,7 +4911,10 @@ async def test_the_real_conversation_fills_the_boxes_and_books_what_was_shown():
         "create_pending_request": "rid-1",
         "update_request": None,
         "get_request": {"menu_id": 5, "menu_name": "マッスルセラピー", "alternatives": []},
+        "ensure_not_stopped": None,
         "_assert_bookable_duration": None,
+        # メニューの上限（表を読む）は、本物の表を使う test_line_over_limit_minutes_real_db.py で確かめる
+        "_longest_minutes_for_menu": None,
         "remember_completed_booking": None,
         "create_notification": None,
         "_handoff_autopilot_to_human": None,
@@ -4855,6 +4926,8 @@ async def test_the_real_conversation_fills_the_boxes_and_books_what_was_shown():
 
     async def send(text):
         with ExitStack() as stack:
+            # 過ぎた日は希望の日にしない（正解 D20 は受け取った日から先だけ）ので、「今日」が 9/7 になる日に受け取る
+            stack.enter_context(_received_at(datetime(2026, 9, 7, 10, 0, tzinfo=JST)))
             stack.enter_context(patch("app.api.line.settings.line_autopilot_enabled", True))
             for name, value in patches.items():
                 stack.enter_context(patch(f"app.api.line.{name}", new=AsyncMock(return_value=value)))
@@ -4873,7 +4946,7 @@ async def test_the_real_conversation_fills_the_boxes_and_books_what_was_shown():
                       new=AsyncMock(return_value=[_slot("14:00", "15:00"), _slot("15:00", "16:00")]))
             )
             stack.enter_context(
-                patch("app.api.line.find_best_practitioner", new=AsyncMock(return_value=(None, None, None, 0, 0)))
+                patch("app.api.line.find_best_practitioner_for_line", new=AsyncMock(return_value=(None, None, None, 0, 0)))
             )
             await _handle_text_message(
                 {"replyToken": "reply-token",
@@ -5027,8 +5100,11 @@ async def test_the_cancel_confirmation_is_executed_on_the_first_yes():
     clear_debounce(uid)
     merge_debounced_message(uid, "やっぱりキャンセルしたい")  # 直前の発言が残っている状態
 
+    cancelled_start = datetime(2026, 9, 16, 13, 35, tzinfo=timezone(timedelta(hours=9)))
     cancelled = AsyncMock(
-        return_value=SimpleNamespace(start_time=datetime(2026, 9, 16, 13, 35, tzinfo=timezone(timedelta(hours=9))))
+        return_value=SimpleNamespace(
+            start_time=cancelled_start, end_time=cancelled_start + timedelta(minutes=60), practitioner_id=None
+        )
     )
     # 解析が会話の流れから日時を拾った場合でも、ボタンの答えは答えとして読む
     parsed = AsyncMock(

@@ -20,6 +20,7 @@ import AlertPopup from './components/Notification/AlertPopup';
 import NotificationPanel from './components/Notification/NotificationPanel';
 import SeriesExtensionModal from './components/Notification/SeriesExtensionModal';
 import ScheduleConflictAlertModal from './components/Notification/ScheduleConflictAlertModal';
+import DoneNotices from './components/DoneNotices';
 import HotPepperSync from './components/HotPepperSync';
 import PublicReserve from './components/PublicReserve';
 import AdminLoginModal from './components/Auth/AdminLoginModal';
@@ -30,6 +31,8 @@ import { useNotification } from './hooks/useNotification';
 import { useNotificationSoundSettings } from './hooks/useNotificationSoundSettings';
 import { rescheduleReservation, getSeries, getPendingSeriesAlerts, getScheduleConflictAlerts, getReservation } from './api/client';
 import { extractErrorMessage } from './utils/errorUtils';
+import { canTellByLine, slotChanged, withNewDone } from './utils/lineNotice';
+import type { DoneReservation } from './utils/lineNotice';
 import type { Reservation, SeriesResponse } from './types';
 
 type PendingRescheduleTarget = {
@@ -85,6 +88,10 @@ function AppContent() {
   const [rescheduleError, setRescheduleError] = useState<string | null>(null);
   const [rescheduleDurationOffset, setRescheduleDurationOffset] = useState(0);
 
+  // LINE とつながっている患者さんの予約を動かした・取り消したあとの「できました」（［LINEで知らせる］つき）
+  const [doneNotices, setDoneNotices] = useState<DoneReservation[]>([]);
+  const showDoneNotice = useCallback((done: DoneReservation) => setDoneNotices((prev) => withNewDone(prev, done)), []);
+
   // Series extension modal state
   const [seriesExtensionTarget, setSeriesExtensionTarget] = useState<SeriesResponse | null>(null);
   const [isTimeTableFullscreen, setIsTimeTableFullscreen] = useState(false);
@@ -135,6 +142,9 @@ function AppContent() {
       addToast(msg, 'warning');
     } else if (event.event_type === 'hotpepper_sync_reminder_urgent') {
       // 本日分のHP未転記 — 最優先アラート（自動で消えない）
+      addToast(msg, 'error');
+    } else if (event.event_type === 'hotpepper_conflict' || event.event_type === 'hotpepper_release_slot') {
+      // ホットペッパー側で人の手がいる知らせ（重なり・枠を空ける）。見落とさないよう自動で消さない
       addToast(msg, 'error');
     } else if (event.event_type === 'hotpepper_sync_reminder') {
       addToast(msg, 'warning');
@@ -271,7 +281,7 @@ function AppContent() {
     setRescheduleError(null);
     setIsSubmittingReschedule(true);
     try {
-      await rescheduleReservation(r.id, {
+      const { data: moved } = await rescheduleReservation(r.id, {
         new_start_time: `${dateStr}T${startTimeStr}:00+09:00`,
         new_end_time: `${dateStr}T${endTimeStr}:00+09:00`,
         new_practitioner_id: pendingRescheduleTarget.practitionerId !== r.practitioner_id ? pendingRescheduleTarget.practitionerId : undefined,
@@ -279,15 +289,19 @@ function AppContent() {
       setReschedulingReservation(null);
       setPendingRescheduleTarget(null);
       setRescheduleDurationOffset(0);
-      setRescheduleSuccess('予約を変更しました');
+      if (slotChanged(r, moved) && canTellByLine(moved)) {
+        showDoneNotice({ message: '予約を変更しました', reservation: moved });
+      } else {
+        setRescheduleSuccess('予約を変更しました');
+        setTimeout(() => setRescheduleSuccess(null), 2000);
+      }
       refresh();
-      setTimeout(() => setRescheduleSuccess(null), 2000);
     } catch (err: unknown) {
       setRescheduleError(extractErrorMessage(err, '予約変更に失敗しました'));
     } finally {
       setIsSubmittingReschedule(false);
     }
-  }, [reschedulingReservation, pendingRescheduleTarget, isSubmittingReschedule, rescheduleDurationOffset]);
+  }, [reschedulingReservation, pendingRescheduleTarget, isSubmittingReschedule, rescheduleDurationOffset, showDoneNotice]);
 
   const cancelReschedule = () => {
     setReschedulingReservation(null);
@@ -537,6 +551,7 @@ function AppContent() {
           onClose={() => setSelectedReservation(null)}
           onUpdate={refresh}
           onStartReschedule={handleStartReschedule}
+          onDone={showDoneNotice}
         />
       )}
 
@@ -565,6 +580,8 @@ function AppContent() {
           </div>
         </div>
       )}
+
+      <DoneNotices items={doneNotices} onDismiss={(item) => setDoneNotices((prev) => prev.filter((d) => d !== item))} />
 
       {/* Toast notifications */}
       <AlertPopup toasts={toasts} onDismiss={removeToast} />

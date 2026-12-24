@@ -159,6 +159,8 @@ class PatientResponse(BaseModel):
     default_duration: Optional[int] = None
     preferred_practitioner_id: Optional[int] = None
     is_active: bool = True
+    line_linked: bool = False  # LINE とつながっている
+    line_autopilot_stopped: bool = False  # スタッフが自動の返事を止めている
     created_at: datetime
     updated_at: datetime
 

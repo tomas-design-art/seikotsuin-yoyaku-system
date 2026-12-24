@@ -14,23 +14,38 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.menu import Menu
 from app.models.practitioner import Practitioner
 from app.models.reservation import Reservation
+from app.services.booking_horizon import is_beyond_horizon
 from app.services.conflict_detector import ACTIVE_STATUSES
 from app.services.business_hours import get_business_hours_for_date
+from app.services.clock_reading import asks_for_clock
 from app.services.schedule_service import get_practitioner_working_hours, is_practitioner_working
+from app.services.same_day_rule import LINE_MINUTE_STEP, format_earliest_start
 from app.services.slot_scorer import build_same_day_candidates
 from app.utils.datetime_jst import JST, now_jst
 
 PRICE_CATEGORY = "price"
 RESERVATION_STATUS_CATEGORY = "reservation_status"
 
-_PRICE_PATTERN = re.compile(r"料金|値段|いくら|おいくら|費用|価格|会計|自費|保険.*(効|適用|使え)|何円")
+# 料金をたずねる言葉。料金の質問かどうか（classify_question）と、文のどこが料金の話か（api/line の _said_beside_the_price）
+# の両方がこれを使う。「いくら」の、料金ではない使い方は含めない：「いくらでも」「いくらか早く」と、「いくら遅くても」
+# 「いくら探しても」（どんなに〜しても。同じ区切りの中で「ても／でも」が続く）。「いくらか聞いてもいいですか」は料金
+_HOWEVER_MUCH = r"(?:(?!です|ます|でしょ)[^。．！!？?、,\n\d聞伺尋教]){0,12}?(?:て|で)も(?!ら)"
+ASKS_THE_PRICE = (
+    r"料金|値段|金額|費用|価格|何円|いくら(?!でも|か(?:早|遅|前|後|短|長|空|あい)|" + _HOWEVER_MUCH + r")"
+)
+_PRICE_PATTERN = re.compile(ASKS_THE_PRICE + r"|会計|自費|保険.*(効|適用|使え)")
 _RESERVATION_STATUS_PATTERN = re.compile(
     r"(?:予約.*(?:入って|して|取れて|ある)|(?:予約|次の予定).*(?:いつ|確認|どう|ある)|(?:私|自分).{0,8}予約.{0,8}(?:教えて|見せて|知りたい)|予約(?:状況|確認)|入ってん)"
 )
-_BUSINESS_HOURS_PATTERN = re.compile(r"営業|何時から|何時まで|開いて|やってま|やってる|休診|休み|定休|祝日|診療時間")
+_BUSINESS_HOURS_PATTERN = re.compile(r"営業|何時から|何時まで|開いて|やってい?ま|やってい?る|休診|休み|定休|祝日|診療時間")
 _AVAILABILITY_PATTERN = re.compile(r"空き|空いて|予約(?:は)?(?:できま|取れ|空)|埋まって")
 _MENU_PATTERN = re.compile(r"メニュー|コース|何分|所要|施術時間|時間は選")
-_PRACTITIONER_PATTERN = re.compile(r"出勤|いますか|いらっしゃ|担当|先生.*(休|出)|シフト")
+# 「います」は、人がいるかを尋ねる言葉のときだけ。「空いています」「やっています」の「います」は人の話ではない
+# （「明日空いていますか？」「何時までやっていますか？」が「空いてますか？」と違う答えになり、最初からのやり直しを案内していた）
+_PRACTITIONER_PATTERN = re.compile(
+    r"出勤|(?<!空いて)(?<!あいて)(?<!開いて)(?<!やって)(?<!営業して)(?<!埋まって)いますか"
+    r"|いらっしゃ|担当|先生.*(休|出|やってい)|シフト"
+)
 
 
 def classify_question(text: str) -> str | None:
@@ -163,7 +178,7 @@ async def _upcoming_reservation_facts(db: AsyncSession, patient_id: int) -> list
             Reservation.start_time >= now_jst(),
         )
         .order_by(Reservation.start_time)
-        .limit(3)
+        .limit(30)  # 一部だけを「承っているご予約」と答えない（変更・取消の一覧と同じ上限）
     )
     facts: list[dict] = []
     for reservation, menu, practitioner in rows.all():
@@ -311,12 +326,43 @@ async def collect_question_facts(
             preferred_practitioner_id=practitioner.id if practitioner else usual_practitioner_id,
             max_results=3,
             preferred_first=True,
+            avoid_patient_id=patient_id,  # ご自身の予約の時間を「空いている」と答えない（CD58）
         )
         facts = {
             "category": category,
             "date": target_date.isoformat(),
             "available_candidates": [candidate.to_dict() for candidate in candidates],
         }
+        asked = str((parsed or {}).get("time") or "")[:5]
+        if asks_for_clock(text, asked) and int(asked.partition(":")[0]) < 24:
+            # 「明日の3時は空いてますか？」。聞かれた時刻（コードが読んだ 15:00）と、その時刻が空いているかを事実で渡す（正解 CD56）
+            hour, _, minute = asked.partition(":")
+            start_min = int(hour) * 60 + int(minute)
+            exact = await build_same_day_candidates(
+                db,
+                target_date,
+                time(*divmod(start_min, 60)),
+                duration,
+                preferred_practitioner_id=practitioner.id if practitioner else usual_practitioner_id,
+                window_start_min=start_min,
+                window_end_min=start_min + duration,
+                max_results=1,
+                preferred_first=True,
+                only_preferred=practitioner is not None,
+                avoid_patient_id=patient_id,
+            )
+            at_asked = [slot.to_dict() for slot in exact if slot.start_time.strftime("%H:%M") == asked]
+            facts["asked_start"] = asked
+            facts["asked_start_is_open"] = bool(at_asked)
+            facts["available_candidates"] = at_asked + [
+                row for row in facts["available_candidates"] if row["start"] != asked
+            ][: 3 - len(at_asked)]
+        if target_date == now_jst().date():
+            # 今日は受け取った時刻の15分後から（正解 A11）。候補が無いのは、閉院が近いなど案内できる時刻が
+            # 残っていないためで、満席とは限らない。AI が「いっぱい」と書かないよう、事実として渡す（CD25）
+            facts["same_day_earliest_start"] = format_earliest_start(now_jst())
+            if not candidates:
+                facts["no_slot_today_reason"] = "今日はもう案内できる時刻が残っていない（満席・いっぱいという意味ではない）"
         if practitioner:
             # 「その担当に空きがあるか」「その日そもそも出勤か」はコードが数えて渡す。
             # AIに推測させない。空きが無い理由が「満席」か「お休み」かを取り違えると、
@@ -348,17 +394,19 @@ async def collect_question_facts(
                 }
                 for menu in menus
             ],
-            "duration_step_minutes": 10,
+            "duration_step_minutes": LINE_MINUTE_STEP,
         }
 
     return None
 
 
 async def next_open_dates(db: AsyncSession, start_date: date, limit: int = 3) -> list[str]:
-    """営業している直近の日付を返す（別日提案の材料）。"""
+    """営業している直近の日付を返す（別日提案の材料）。LINE で受ける最後の日より先は入れない（正解 D20・CD64）。"""
     found: list[str] = []
     for offset in range(1, 15):
         target = start_date + timedelta(days=offset)
+        if is_beyond_horizon(target):
+            break
         hours = await get_business_hours_for_date(db, target)
         if hours.is_open:
             found.append(target.isoformat())

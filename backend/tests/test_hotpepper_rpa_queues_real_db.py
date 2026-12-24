@@ -33,6 +33,7 @@ import app.main  # noqa: F401
 from app.api.hotpepper import pending_sync, reconcile_queue, reservations_by_date
 from app.database import Base
 from app.database import engine as app_engine
+from app.models.audit_log import AuditLog
 from app.models.menu import Menu, MenuPriceTier
 from app.models.patient import Patient
 from app.models.practitioner import Practitioner
@@ -53,6 +54,7 @@ _TABLES = [
     Reservation.__table__,
     RpaCallLog.__table__,
     NotificationLog.__table__,
+    AuditLog.__table__,  # 「押さえた」の報告は、LINE で取り消された予約かを操作の記録で見る（CD81）
 ]
 
 

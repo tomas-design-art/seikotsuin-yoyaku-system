@@ -7,7 +7,7 @@ import re
 from datetime import date
 
 
-from app.services.reply_plan import POLISH_PROMPT, ReplyPlan
+from app.services.reply_plan import POLISH_PROMPT, PROMISES_STAFF_REPLY, ReplyPlan, done_plan
 
 logger = logging.getLogger(__name__)
 
@@ -39,16 +39,60 @@ _POLISH_RETRY_NOTE = (
 # 文の区切り（。？！・改行）をまたがず、長さにも上限を付ける。
 # ★2026-10-07 夜: 「お疲れ様です。」「この度は…ありがとうございます。」で始まる返信は挨拶と数えず、
 # 返信のたびに付いていた（実機）。これも挨拶に含め、頭に続けて並んだ挨拶はまとめて落とす。
-_OPENING_GREETING = re.compile(
-    r"^(?:[\s　]*(?:"
+# ★2026-12-14: 「いつもお疲れ様です。」が2通目にも付いていた（本番の複製のテスト）。「いつも」付きも同じ挨拶。
+# ★2026-12-20: 「いつも大変お世話になっております。」が2通目に残った（通しのテスト S36・正解 B4）。「いつも」の直後の語を
+# 並べて見ていたので、間に「大変」が入ると外れた。「お世話になって（おります／います）」と「お疲れ様…」で終わる1文は、
+# 前に付く語を並べず、その1文ごと挨拶とする。広げるのはこの2つだけ（「毎度…」「いつも助かって…」は
+# オーナーの決め待ちなので当てない）。
+# Claude Code が決めたこと（根拠：D8 ＝ 案内した日時・担当は、コードが決めたとおりに残す）：前に付く語に読点・数字・空白が
+# あれば当てない。「12/21(月) 13:00〜のご予約ですね、いつもお疲れ様です。」を文ごと消すと、日時まで消えるため。
+# 頭の呼びかけ（「〜様、」「いつも、」）の読点だけは許す。
+_GREETING_LEAD = (
+    r"(?:[^。．\n？?！!、，0-9０-９]{1,15}(?:様|さま|さん)、|いつも、)?"
+    r"(?:(?!毎度)[^。．\n？?！!、，\s　0-9０-９:：]){0,20}"
+)
+_GREETING_PHRASE = (
+    r"(?:"
     r"いつも(?:当院|ご利用|ご来院|お世話)[^。．\n？?！!]{0,20}"
     r"(?:ありがとうございます|ありがとうございました|なっております)"
-    r"|お世話になって(?:おります|います)"
+    rf"|{_GREETING_LEAD}お世話になって(?:おります|います)"
     r"|平素(?:より)?[^。．\n？?！!]{0,20}ありがとうございます"
-    r"|お疲れ(?:様|さま)です"
+    rf"|{_GREETING_LEAD}お疲れ(?:様|さま)[^。．\n？?！!、，\s　0-9０-９:：]{{0,10}}"
     r"|この度は[^。．\n？?！!]{0,30}ありがとうございます"
-    r")[。．！!]?[\s　]*\n?)+"
+    # 1文がそこで終わるときだけ。「お世話になっております、12/21(月)…」のように用件が続く文は、文ごと残す
+    r")(?=[。．！!\s　]|$)"
 )
+_OPENING_GREETING = re.compile(rf"^(?:[\s　]*{_GREETING_PHRASE}[。．！!]?[\s　]*\n?)+")
+
+
+# 2文目以降に置かれた挨拶（2026-12-14 本番の複製のテスト）。頭の挨拶だけを落としていたので、
+#   「ご連絡ありがとうございます。いつもお世話になっております。」
+#   「承知いたしました。…のご予約ですね。いつもお疲れ様です。こちらのご予約を…」
+# のように2通目以降にも挨拶が残った（正解 B4）。挨拶の1文がまるごと文の区切りに挟まれているときだけ落とす。
+_GREETING_SENTENCE = re.compile(rf"(?:^|(?<=[。．！!？?\n]))[ \t　]*{_GREETING_PHRASE}[。．！!]?[ \t　]*")
+
+
+def _without_greetings(message: str) -> str:
+    stripped = _GREETING_SENTENCE.sub("", message)
+    stripped = re.sub(r"\n[ \t　]+\n", "\n\n", stripped)
+    return re.sub(r"\n{3,}", "\n\n", stripped).strip()
+
+
+def has_greeting(message: str | None) -> bool:
+    """どこかに関係性の挨拶の1文があり、落としても本文が残るか（その日の挨拶として数える）。"""
+    text = message or ""
+    return bool(_GREETING_SENTENCE.search(text)) and bool(_without_greetings(text))
+
+
+def strip_greetings(message: str) -> str:
+    """関係性の挨拶の1文を、頭でも途中でも落とす。挨拶が無ければ1文字も変えない。
+
+    落とした結果が空になるなら元の文を返す（挨拶しか無い返信を消してしまわない）。
+    """
+    text = message or ""
+    if not _GREETING_SENTENCE.search(text):
+        return text
+    return _without_greetings(text) or text
 
 
 def has_opening_greeting(message: str | None) -> bool:
@@ -105,14 +149,13 @@ SITUATION_GUIDES = {
         "（患者の はい/いいえ がどちらの質問への答えか分からなくなり、取消が実行されない）。"
     ),
     "change_done": "予約変更の完了と、変更後の日時・担当を伝える。",
-    "slot_taken": "候補が直前に埋まったことを詫び、別候補または別日時の選択を促す。",
-    "handoff_to_human": "担当者からご連絡することだけを簡潔に伝える。引き継ぐ理由や原因は推測しないし説明もしない。",
+    "slot_taken": "そのお時間のご予約を承れなかったことを詫び、別候補または別日時の選択を促す。『埋まった』『満席』とは言わない。",
     "parse_failed": "聞き取れなかったことを詫び、希望日と時間帯の例を添えて言い直しを促す。",
     "reconfirm_yes_no": "何に対する確認かを明示し、はい/いいえでの返答を促す。",
     "conversation_expired": "一定時間が経過したため前回の未確定内容を破棄したことと、最初から案内することを伝える。",
     "conversation_restarted": "希望に沿って未確定内容を破棄し、予約を最初から案内することを伝える。",
     "conversation_abandoned": "今回は予約せず会話を終了したことを穏やかに受け止め、またの連絡を歓迎する。",
-    "cancel_failed": "キャンセル処理が完了しなかったことを詫び、再試行か担当者対応を案内する。",
+    "cancel_failed": "キャンセル処理が完了しなかったことを詫び、もう一度試すか、医院に直接電話するよう案内する。",
     "cancel_aborted": "キャンセルを取りやめたことを自然に伝える。",
     "change_target_missing": "変更対象の予約を確認できないため、改めて変更希望を伝えてもらう。",
     "change_aborted": "提示した変更候補を取りやめ、別の希望日時を尋ねる。",
@@ -120,7 +163,6 @@ SITUATION_GUIDES = {
     "identity_retry": "本人確認情報を見つけられなかったため、最初から入力し直せるよう案内する。",
     "usual_accepted": "いつもの内容を受け付けたことを自然に伝え、足りない日時だけを尋ねる。",
     "answer_question": "確定事実にあるシステムの値だけを根拠に質問へ答える。事実に無いことは答えず、推測もしない。",
-    "price_to_staff": "料金は金額を一切述べず、スタッフから案内すると伝える。",
     "no_candidates": (
         "ご希望の条件では空きがなかったことを伝え、別の日や時間帯を提案して次の選択肢を示す。黙って終わらせない。"
         "day_availability にその日の空きが残っている場合は、先にそれを具体的に伝えてから別日を出す。"
@@ -152,7 +194,14 @@ def _slot_details(context: dict) -> str:
     return "（".join(parts[:1]) + (f"（{'・'.join(parts[1:])}）" if len(parts) > 1 else "")
 
 
+# 答えを書けなかったとき。スタッフがあとから返す前提にせず、医院への電話を案内する（正解 A10・I2・I3）
+_CALL_THE_CLINIC = "大変申し訳ございません。\nお手数ですが、医院に直接お電話ください。"
+
+
 def _fallback(situation: str, context: dict) -> str:
+    done = done_plan(situation, context)
+    if done is not None:
+        return done.render()
     slot = _slot_details(context)
     alternatives = context.get("alternatives") or []
     if situation == "confirm_slot":
@@ -170,7 +219,8 @@ def _fallback(situation: str, context: dict) -> str:
             header = (
                 "その日の空いているお時間をご案内します。"
                 if context.get("vague") or context.get("date_only")
-                else "ご希望の時間は満席でしたので、近い空き枠をご案内します。"
+                # 取れない理由は、ほかの予約・止めている時間・近すぎる時刻のどれもある。「満席」と決めつけない（正解 CD25・CD29）
+                else "ご希望のお時間はご案内できる枠がございませんので、近い空き枠をご案内します。"
             )
         lines = [header, *(f"{index}. {item.get('label', '')}" for index, item in enumerate(alternatives, 1))]
         lines.append("ご希望の番号を返信してください。別の日時でもお探しできます。")
@@ -205,7 +255,7 @@ def _fallback(situation: str, context: dict) -> str:
     if situation == "ask_date_for_time":
         return f"{context.get('time', 'その時間')}ですね。ご希望の日を教えてください。"
     if situation == "cancel_failed":
-        return "キャンセル処理を完了できませんでした。もう一度お試しいただくか、担当者へご連絡ください。"
+        return "申し訳ございません。キャンセル処理を完了できませんでした。\nもう一度お試しいただくか、医院に直接お電話ください。"
     if situation == "cancel_aborted":
         return "承知しました。キャンセルは取りやめました。"
     if situation == "change_target_missing":
@@ -228,14 +278,14 @@ def _fallback(situation: str, context: dict) -> str:
             f"{context.get('reason') or '休診日'}のため、ご予約を承れません。{guide}\n"
             "ご都合のよい日を教えていただけますか。"
         )
-    if situation == "price_to_staff":
-        return "料金についてはスタッフからあらためてご案内いたします。"
     if situation == "small_talk":
         return "ご連絡ありがとうございます。ご用がありましたら、いつでもお知らせください。"
     if situation == "waiting_ack":
         return "お待たせして申し訳ございません。引き続き承っておりますので、ご希望を教えていただけますでしょうか。"
     if situation == "answer_question":
-        return "ご質問の内容を確認のうえ、担当者からご案内いたします。"
+        if context.get("category") == "availability":
+            return _openings_answer(context)
+        return _CALL_THE_CLINIC
     if situation == "reservation_status":
         reservations = context.get("upcoming_reservations") or []
         if not reservations:
@@ -251,10 +301,10 @@ def _fallback(situation: str, context: dict) -> str:
         "ask_datetime": "ご希望の日時を教えてください。\n例: 明日の午後3時",
         "ask_menu": "ご希望のメニューを選んでください。",
         "parse_failed": "うまく聞き取れず申し訳ありません。ご希望の日にちと時間帯をもう一度教えていただけますか？\n例: 明日の午後3時ごろ",
-        "handoff_to_human": "内容を確認のうえ担当者からご案内します。少々お待ちください。",
-        "slot_taken": "申し訳ありません。候補枠が直前に埋まりました。別の候補またはご希望日時を教えてください。",
+        # 「はい」の時点で取れなかった理由は、ほかの予約とも、止めている時間とも限らない。「埋まりました」と言わない（正解 CD29）
+        "slot_taken": "申し訳ありません。そのお時間はご予約を承れませんでした。別の候補またはご希望日時を教えてください。",
     }
-    return templates.get(situation, "内容を確認いたします。")
+    return templates.get(situation, _CALL_THE_CLINIC)
 
 
 _TIME_PATTERN = re.compile(r"(?<!\d)([0-2]?\d)[:：]([0-5]\d)|(?<!\d)([0-2]?\d)時(?:([0-5]?\d)分)?")
@@ -286,30 +336,36 @@ _DATE_WITH_WEEKDAY_PATTERN = re.compile(
 _WEEKDAY_NAMES = "月火水木金土日"
 
 
+# 施術者の予約を止めている時間（枠オサエ・時間休・休暇など）を入れた事実の箱。ここに出てくる時刻は「空いている」
+# 根拠にならない（正解 D15）。日付は「その日に止めている時間がある」事実として言ってよいので、日付だけ数える。
+_STOP_TIME_KEYS = {"unavailable_times"}
+
+
 def _temporal_facts(value: object, strict: bool = True) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
     times: set[tuple[int, int]] = set()
     dates: set[tuple[int, int]] = set()
 
-    def collect(item: object, key: str | None = None) -> None:
+    def collect(item: object, key: str | None = None, stop_times: bool = False) -> None:
         if isinstance(item, dict):
             for child_key, child in item.items():
                 # 過去の会話は事実ではない（古い日付の持ち込みを防ぐ）
                 if child_key == "recent_history":
                     continue
-                collect(child, child_key)
+                collect(child, child_key, stop_times or child_key in _STOP_TIME_KEYS)
             return
         if isinstance(item, list):
             for child in item:
-                collect(child, key)
+                collect(child, key, stop_times or key in _STOP_TIME_KEYS)
             return
         if item in (None, ""):
             return
         text = str(item)
         if not strict or key in _STRICT_TEMPORAL_KEYS:
-            for match in _TIME_PATTERN.finditer(text):
-                hour = int(match.group(1) or match.group(3))
-                minute = int(match.group(2) or match.group(4) or 0)
-                times.add((hour, minute))
+            if not (stop_times or key in _STOP_TIME_KEYS):
+                for match in _TIME_PATTERN.finditer(text):
+                    hour = int(match.group(1) or match.group(3))
+                    minute = int(match.group(2) or match.group(4) or 0)
+                    times.add((hour, minute))
             for iso_match in re.finditer(r"\d{4}-(\d{1,2})-(\d{1,2})", text):
                 dates.add((int(iso_match.group(1)), int(iso_match.group(2))))
             for match in _DATE_PATTERN.finditer(text):
@@ -434,8 +490,10 @@ _MENU_DURATION_PATTERN = re.compile(r"(\d{1,3})\s*分")
 _RETRY_NOTES = {
     "contradiction": "\n前回の返信は確定事実と異なる日時を含んでいました。確定事実の日時だけを使って書き直してください。",
     "unsupported_claim": "\n前回の返信は確定事実に無いシステム状態や患者の症状の推測を含んでいました。原因・障害・体調の推測には触れず、確定事実にあることだけで書き直してください。",
+    "staff_promise": "\n前回の返信は、あとで院の人が連絡や返事をすると約束していました。その約束は書かず、いま伝えられる事実と、患者に次にしてほしいことだけで書き直してください。",
     "spec_claim": "\n前回の返信は院の枠の組み方や施術時間のルールを勝手に説明していました。院の仕組みには触れず、確定情報にある施術時間だけを使って書き直してください。",
     "alternative_context": "\n前回の返信は候補の日付や患者が指定した条件と矛盾していました。同日の候補を別日と呼ばず、時刻未指定なら希望時間帯が満席とは書かず、料金にも触れずに書き直してください。",
+    "occupied_time": "\n前回の返信は、ご案内できる枠の無い時刻を「空いている」と書いていました。空いていると書いてよいのは、確定事実の候補の開始時刻（available_candidates の start・open_blocks の中で施術時間が収まる時刻）だけです。書き直してください。",
     "repeated_reply": "\n前回の返信は直近のあなた自身の返答と同じ定型的な冒頭を繰り返していました。患者の最新発言と確定事実にだけ応じ、同じ挨拶や体調への問いかけを繰り返さずに書き直してください。",
     "reasked_known_slot": "\n前回の返信は、すでに患者から受け取っている項目をもう一度尋ねていました。booking_form.filled にある項目は確定済みとして扱い、booking_form.missing にある項目だけを尋ねて書き直してください。",
     "ignored_preferred_practitioner": "\n前回の返信は、患者が指名した担当者を出せない事実に触れずに別の担当者の枠だけを並べていました。指名された担当者の名前を出し、その条件では空きが無いことを先に伝えてから候補を案内してください。",
@@ -528,6 +586,82 @@ def _asserts_unsupported_absence(context: dict, reply: str) -> bool:
         if practitioner.get("off_days") or practitioner.get("unavailable_times"):
             return False
     return True
+
+
+# 「空いている・お取りできる」と言い切る言葉と、その打ち消し。
+_CALLS_IT_OPEN = re.compile(
+    r"空いて|空きが|空きは|空きも|ご案内(?:でき|が?可能|いただけ)|お取り(?:でき|が?可能|いただけ)"
+    r"|ご?予約(?:でき|が?可能|いただけ|をお取りでき)|可能です|可能でございます|大丈夫です|いかがで"
+)
+_CALLS_IT_CLOSED = re.compile(r"ません|ない|なく|なし|おらず|埋ま|いっぱい|満席|難し|かね|終了|過ぎ")
+# 文の中で、別々のことを言っている切れ目（「15:00は埋まっておりますが、16:30なら空いております」）
+_CLAUSE_END = re.compile(r"[。！!？?\n]|(?:が|ため|ので|けれど|けれども|ものの)、|(?<=なく)、|(?<=おらず)、")
+# 時間帯の終わり・幅の端は「その時刻から取れる」の意味ではない（「13:00〜15:30」「15時まで」「16時以降」）
+_RANGE_BEFORE = re.compile(r"(?:[〜～\-–—]|から)\s*$")
+_RANGE_AFTER = re.compile(r"^\s*(?:まで|以降|より前|以前|の間)")
+
+
+def _openings(context: dict) -> tuple[set[int], list[tuple[int, int]]] | None:
+    """案内できる開始時刻と、開始してよい幅（分）。空きの事実を渡していない場面は None。"""
+    day = context.get("day_availability") or {}
+    if context.get("category") != "availability" and not day:
+        return None
+
+    def minutes(label: str) -> int:
+        hour, _, minute = label.partition(":")
+        return int(hour) * 60 + int(minute)
+
+    starts = {
+        minutes(str(row["start"])[:5])
+        for key in ("available_candidates", "alternatives")
+        for row in context.get(key) or []
+        if isinstance(row, dict) and row.get("start")
+    }
+    need = int(day.get("requested_duration_minutes") or 0)
+    spans = []
+    for entry in day.get("practitioners") or []:
+        for block in entry.get("open_blocks") or []:
+            first, _, last = str(block).partition("〜")
+            spans.append((minutes(first), minutes(last) - need))
+    return starts, spans
+
+
+def _calls_an_occupied_time_open(context: dict, reply: str) -> bool:
+    """案内できる枠の無い時刻を「空いている」と書いていないか。空いているかは、プログラムが数えた枠だけで決める。"""
+    openings = _openings(context)
+    if openings is None:
+        return False
+    starts, spans = openings
+    for clause in _CLAUSE_END.split(reply):
+        if not _CALLS_IT_OPEN.search(clause) or _CALLS_IT_CLOSED.search(clause):
+            continue
+        for match in _TIME_PATTERN.finditer(clause):
+            if _RANGE_BEFORE.search(clause[: match.start()]) or _RANGE_AFTER.search(clause[match.end():]):
+                continue
+            at = int(match.group(1) or match.group(3)) * 60 + int(match.group(2) or match.group(4) or 0)
+            if at not in starts and not any(first <= at <= last for first, last in spans):
+                return True
+    return False
+
+
+def _openings_answer(context: dict) -> str:
+    """空きの質問への答えの骨格。聞かれた時刻が取れるかと、案内できる枠だけを言う（理由は決めつけない・正解 CD25）。"""
+    rows = [str(row.get("label")) for row in context.get("available_candidates") or [] if row.get("label")]
+    lines = []
+    asked = context.get("asked_start")
+    if asked and context.get("asked_start_is_open"):
+        lines.append(f"{asked}はご案内できます。")
+    elif asked:
+        lines.append(f"申し訳ございません。{asked}はご案内できる枠がございません。")
+    if rows:
+        lines.append("ご案内できるお時間は次のとおりです。")
+        lines.extend(f"・{row}" for row in rows)
+        lines.append("ご希望の日時をお知らせください。")
+    else:
+        if not lines:
+            lines.append("申し訳ございません。ご案内できる枠がございません。")
+        lines.append("別の日時でもお探しできますので、ご希望をお知らせください。")
+    return "\n".join(lines)
 
 
 def _has_unsupported_claim(context: dict, reply: str) -> bool:
@@ -804,7 +938,8 @@ async def compose_reply(situation: str, context: dict) -> str:
                 "- 候補を挙げても、希望の時間帯を尋ねてもよい。会話の流れで自然な方を選ぶ。\n"
                 "- working が偽の施術者は出勤していない。空きが無いこととは区別して伝える。\n"
                 "- shorter_than_requested は希望の施術時間に満たない空き。"
-                "患者が「短くてもよい」と述べた場合にだけ触れる。こちらから短縮を勧めない。\n"
+                "患者が「短くてもよい」と述べた場合にだけ触れる。こちらから短縮を勧めない"
+                "（「このあとすぐ」「今から」の案内と、取れなかったあとの短縮の案内は、プログラムが組んだ骨格の文に従う・正解 D16・D17）。\n"
             )
         facts = {
             key: value
@@ -831,8 +966,8 @@ async def compose_reply(situation: str, context: dict) -> str:
   施術時間について触れるときは、院の確定情報にあるメニューの施術時間だけを使う。
 - システムの状態・障害・エラー・処理状況について、確定事実に無いことを書かない。
 - 患者の症状や体調について、確定事実に無い推測を書かない（症状の話が出ていない場面で「お痛みは大丈夫ですか」などと書かない）。
-- 担当者に代わる理由を創作しない。理由が確定事実に無ければ、理由には一切触れず引き継ぎだけを伝える。
-- 料金・費用・保険適用の可否には答えない。金額を一切書かず、スタッフから案内すると伝える。
+- この返信のあとに院の人が別に連絡や返事をすることはない。それを約束する文や、待っていてもらう文を書かない。
+- 料金・費用・保険適用の可否については、患者に聞かれていても何も書かない（金額も、誰が答えるかも）。料金の案内は、プログラムが決まった文で別に送る。
 - 敬語。1〜3文。絵文字は最大1つ。1メッセージ1論点。
 - 医療的な指示・診断はしない。痛みには一言いたわる程度に留める。
 - 毎回の挨拶、患者名の呼びかけ、体調確認は不要。直近の会話で既に使った挨拶・質問は繰り返さない。
@@ -868,11 +1003,17 @@ async def compose_reply(situation: str, context: dict) -> str:
                 if _has_temporal_contradiction(context, text, situation):
                     reason = "contradiction"
                     continue
+                if _calls_an_occupied_time_open(context, text):
+                    reason = "occupied_time"
+                    continue
                 if _has_unsupported_claim(context, text):
                     reason = "unsupported_claim"
                     continue
                 if _has_wrong_booking_outcome(situation, text):
                     reason = "unsupported_claim"
+                    continue
+                if PROMISES_STAFF_REPLY.search(text):
+                    reason = "staff_promise"
                     continue
                 if _asks_more_than_one_question(situation, text):
                     reason = "extra_question"

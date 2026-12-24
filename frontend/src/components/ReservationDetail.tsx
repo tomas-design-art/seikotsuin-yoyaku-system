@@ -1,23 +1,28 @@
 import HelpTip from './HelpTip';
 import { useState, useEffect, useMemo } from 'react';
-import { X, CheckCircle, XCircle, ArrowRightLeft, Clock, Pencil, Repeat, Trash2 } from 'lucide-react';
+import { X, CheckCircle, XCircle, ArrowRightLeft, Clock, Pencil, Repeat, Send, Trash2 } from 'lucide-react';
 import type { Reservation, Practitioner, Patient, Menu } from '../types';
 import { STATUS_COLORS, CHANNEL_ICONS, CHANNEL_LABELS } from '../types';
 import type { ReservationColor } from '../types';
 import {
-  confirmReservation, cancelRequest, cancelApprove, changeApprove,
+  confirmReservation, cancelRequest, cancelApprove, changeApprove, getReservation,
   rejectReservation, updateReservation, getPractitioners, getPatients, getMenus, getSettings,
   getReservationColors, cancelSeriesFrom, editSeriesFrom, getSeriesReservations,
 } from '../api/client';
 import { extractErrorMessage } from '../utils/errorUtils';
 import { generate5MinOptions } from '../utils/timeUtils';
 import { normalizeSearchText } from '../utils/normalizeUtils';
+import { canTellByLine, slotChanged } from '../utils/lineNotice';
+import type { DoneReservation } from '../utils/lineNotice';
+import LineNoticeDialog from './LineNoticeDialog';
 
 interface ReservationDetailProps {
   reservation: Reservation;
   onClose: () => void;
   onUpdate: () => void;
   onStartReschedule?: (reservation: Reservation) => void;
+  /** LINE とつながっている患者さんの予約を動かした・取り消したとき（［LINEで知らせる］つきの帯を出す） */
+  onDone: (done: DoneReservation) => void;
 }
 
 const STATUS_LABELS: Record<string, string> = {
@@ -31,11 +36,12 @@ const STATUS_LABELS: Record<string, string> = {
   EXPIRED: '期限切れ',
 };
 
-export default function ReservationDetail({ reservation, onClose, onUpdate, onStartReschedule }: ReservationDetailProps) {
+export default function ReservationDetail({ reservation, onClose, onUpdate, onStartReschedule, onDone }: ReservationDetailProps) {
   const r = reservation;
   const [actionError, setActionError] = useState<string | null>(null);
-  const [confirmDialog, setConfirmDialog] = useState<{ message: string; action: () => Promise<unknown>; successMessage: string } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{ message: string; action: () => Promise<Reservation | undefined>; successMessage: string } | null>(null);
   const [successPopup, setSuccessPopup] = useState<string | null>(null);
+  const [showLineNotice, setShowLineNotice] = useState(false);
   const durationMin = (new Date(r.end_time).getTime() - new Date(r.start_time).getTime()) / 60000;
 
   // Series state
@@ -146,6 +152,18 @@ export default function ReservationDetail({ reservation, onClose, onUpdate, onSt
     })()
     : [];
 
+  // 「できました」を出して閉じる。changed＝日時が動いた・取り消した予約（LINE の患者さんなら［LINEで知らせる］つきの帯にする）
+  const finish = (message: string, changed?: Reservation) => {
+    onUpdate();
+    if (changed && canTellByLine(changed)) {
+      onDone({ message, reservation: changed });
+      onClose();
+      return;
+    }
+    setSuccessPopup(message);
+    setTimeout(() => { setSuccessPopup(null); onClose(); }, 1500);
+  };
+
   const handleSaveEdit = async () => {
     setActionError(null);
     setSaving(true);
@@ -155,7 +173,7 @@ export default function ReservationDetail({ reservation, onClose, onUpdate, onSt
       const changeLogs = r.notes?.split('\n').filter(line => line.includes('から予約変更')) || [];
       const fullNotes = [...changeLogs, editNotes].filter(Boolean).join('\n') || null;
 
-      await updateReservation(r.id, {
+      const { data: saved } = await updateReservation(r.id, {
         patient_id: editPatientId,
         practitioner_id: editPractitionerId,
         menu_id: editMenuId,
@@ -165,9 +183,7 @@ export default function ReservationDetail({ reservation, onClose, onUpdate, onSt
         notes: fullNotes,
       } as Record<string, unknown>);
       setIsEditing(false);
-      setSuccessPopup('予約を更新しました');
-      onUpdate();
-      setTimeout(() => { setSuccessPopup(null); onClose(); }, 1500);
+      finish('予約を更新しました', slotChanged(r, saved) ? saved : undefined);
     } catch (err: unknown) {
       setActionError(extractErrorMessage(err, '更新に失敗しました'));
       onUpdate();
@@ -176,29 +192,43 @@ export default function ReservationDetail({ reservation, onClose, onUpdate, onSt
     }
   };
 
-  const handleConfirmedAction = (message: string, action: () => Promise<unknown>, successMessage: string) => {
+  // changed＝操作の結果から、患者さんに知らせる予約を取り出す（知らせる意味のない操作では渡さない）
+  const handleConfirmedAction = <T,>(
+    message: string,
+    action: () => Promise<T>,
+    successMessage: string,
+    changed?: (result: T) => Promise<Reservation | undefined>,
+  ) => {
     setActionError(null);
-    setConfirmDialog({ message, action, successMessage });
+    setConfirmDialog({
+      message,
+      successMessage,
+      action: async () => {
+        const result = await action();
+        return changed ? changed(result) : undefined;
+      },
+    });
   };
 
   const executeConfirmedAction = async () => {
     if (!confirmDialog) return;
     setActionError(null);
     try {
-      await confirmDialog.action();
+      const changed = await confirmDialog.action();
       setConfirmDialog(null);
-      setSuccessPopup(confirmDialog.successMessage);
-      onUpdate();
-      setTimeout(() => {
-        setSuccessPopup(null);
-        onClose();
-      }, 1500);
+      finish(confirmDialog.successMessage, changed);
     } catch (err: unknown) {
       setConfirmDialog(null);
       setActionError(extractErrorMessage(err, 'アクションの実行に失敗しました'));
       // 失敗時もサーバー状態を再取得してUIと同期（二重クリック等で古い状態を参照するのを防ぐ）
       onUpdate();
     }
+  };
+
+  // 変更の承認では、新しい時間の予約が別の番号で決まる。取れなくても承認はできているので、失敗とは出さない
+  const newReservationOf = async (res: { data: { new_reservation_id: number | null } }) => {
+    if (!res.data.new_reservation_id) return undefined;
+    return getReservation(res.data.new_reservation_id).then((found) => found.data).catch(() => undefined);
   };
 
   // Parse change logs from notes
@@ -627,9 +657,17 @@ export default function ReservationDetail({ reservation, onClose, onUpdate, onSt
                   </button>
                 </>
               )}
+              {canTellByLine(r) && (
+                <button
+                  onClick={() => setShowLineNotice(true)}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-green-100 text-green-700 text-sm rounded hover:bg-green-200"
+                >
+                  <Send size={14} /> LINEで知らせる
+                </button>
+              )}
               {r.status === 'CANCEL_REQUESTED' && (
                 <button
-                  onClick={() => handleConfirmedAction('キャンセルを承認しますか？', () => cancelApprove(r.id), 'キャンセルを承認しました')}
+                  onClick={() => handleConfirmedAction('キャンセルを承認しますか？', () => cancelApprove(r.id), 'キャンセルを承認しました', async (res) => res.data)}
                   className="flex items-center gap-1 px-3 py-1.5 bg-red-500 text-white text-sm rounded hover:bg-red-600"
                 >
                   <CheckCircle size={14} /> キャンセル承認
@@ -637,7 +675,7 @@ export default function ReservationDetail({ reservation, onClose, onUpdate, onSt
               )}
               {r.status === 'CHANGE_REQUESTED' && (
                 <button
-                  onClick={() => handleConfirmedAction('変更を承認しますか？', () => changeApprove(r.id), '変更を承認しました')}
+                  onClick={() => handleConfirmedAction('変更を承認しますか？', () => changeApprove(r.id), '変更を承認しました', newReservationOf)}
                   className="flex items-center gap-1 px-3 py-1.5 bg-blue-500 text-white text-sm rounded hover:bg-blue-600"
                 >
                   <ArrowRightLeft size={14} /> 変更承認
@@ -677,6 +715,8 @@ export default function ReservationDetail({ reservation, onClose, onUpdate, onSt
           )}
         </div>
       </div>
+
+      {showLineNotice && <LineNoticeDialog reservation={r} onClose={() => setShowLineNotice(false)} />}
 
       {/* Confirmation dialog */}
       {confirmDialog && (

@@ -7,6 +7,7 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.patient import Patient
+from app.services.slot_guard import lock_patient_numbers
 from app.utils.normalize import normalize_search_text
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,8 @@ def split_name_if_delimited(v: str | None) -> tuple[str | None, str | None]:
 
 
 async def _generate_patient_number(db: AsyncSession) -> str:
-    """P000001 形式で一意な患者番号を自動採番"""
+    """P000001 形式で一意な患者番号を自動採番（同時に来た別の登録と重ならないよう、鍵を取ってから最大を読む）"""
+    await lock_patient_numbers(db)
     result = await db.execute(
         select(func.max(Patient.patient_number))
         .where(Patient.patient_number.op("~")(r"^P\d+$"))
@@ -233,16 +235,22 @@ async def find_unique_patient_by_phone(db: AsyncSession, phone: str) -> Patient 
 
     LINE setup では氏名の表記揺れを許容する一方、家族共用番号を誤紐づけしない。
     """
+    matches = [patient for patient in await find_patients_by_phone(db, phone) if patient.is_active]
+    return matches[0] if len(matches) == 1 else None
+
+
+async def find_patients_by_phone(db: AsyncSession, phone: str) -> list[Patient]:
+    """電話番号が合う患者を全員返す。無効にした（一覧から外した）患者も含む。"""
     normalized_phone = normalize_phone(phone)
     if not normalized_phone:
-        return None
+        return []
+    patients = (await db.execute(select(Patient).where(Patient.phone.is_not(None)).order_by(Patient.id))).scalars().all()
+    return [patient for patient in patients if normalize_phone(patient.phone) == normalized_phone]
 
-    patients = (await db.execute(select(Patient).where(Patient.is_active == True))).scalars().all()
-    matches = [
-        patient for patient in patients
-        if patient.phone and normalize_phone(patient.phone) == normalized_phone
-    ]
-    return matches[0] if len(matches) == 1 else None
+
+async def lock_patients_by_phone(db: AsyncSession, phone: str) -> None:
+    """同じ電話番号の患者を同時に作らない（この書き込みが終わるまで押さえる）。"""
+    await _acquire_patient_match_lock(db, name=None, phone=phone, line_id=None)
 
 
 async def find_unique_patient_by_reading_and_birth_date(
@@ -251,9 +259,19 @@ async def find_unique_patient_by_reading_and_birth_date(
     birth_date: date,
 ) -> Patient | None:
     """読み仮名と生年月日がともに一意に一致する有効患者だけを返す。"""
+    matches = await find_patients_by_reading_and_birth_date(db, reading, birth_date)
+    return matches[0] if len(matches) == 1 else None
+
+
+async def find_patients_by_reading_and_birth_date(
+    db: AsyncSession,
+    reading: str,
+    birth_date: date,
+) -> list[Patient]:
+    """読み仮名と生年月日がともに一致する有効患者を全員返す。"""
     normalized_reading = normalize_search_text(reading).replace(" ", "")
     if not normalized_reading:
-        return None
+        return []
 
     patients = (await db.execute(select(Patient).where(Patient.is_active == True))).scalars().all()
     matches = []
@@ -268,7 +286,7 @@ async def find_unique_patient_by_reading_and_birth_date(
         )
         if reading_matches and patient.birth_date == birth_date:
             matches.append(patient)
-    return matches[0] if len(matches) == 1 else None
+    return matches
 
 
 async def find_or_create_patient(

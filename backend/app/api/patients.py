@@ -1,17 +1,20 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, and_, update
-from typing import Literal
+from typing import Literal, Optional
 import re
 
 from app.database import get_db
 from app.api.auth import require_staff
+from app.api.reservations import _safe_log_action
 from app.models.patient import Patient
 from app.models.reservation import Reservation
 from app.schemas.patient import (
     PatientCreate, PatientUpdate, PatientResponse, PatientPageResponse,
     CandidateQuery, CandidateResponse, PatientPurgeRequest, _normalize_phone, build_name,
 )
+from app.services import line_autopilot_stop
+from app.services.patient_match import _generate_patient_number
 from app.utils.normalize import normalize_search_text, HIRA_CHARS, KATA_CHARS
 
 router = APIRouter(prefix="/api/patients", tags=["patients"])
@@ -29,20 +32,6 @@ def _normalize_for_compare(s: str | None) -> str:
 def _sql_kana_normalize(col):
     """SQLカラムのひらがな→カタカナ変換 + lower (PostgreSQL translate)"""
     return func.lower(func.translate(col, HIRA_CHARS, KATA_CHARS))
-
-
-async def _generate_patient_number(db: AsyncSession) -> str:
-    """P000001 形式で一意な患者番号を自動採番"""
-    result = await db.execute(
-        select(func.max(Patient.patient_number))
-        .where(Patient.patient_number.op("~")(r"^P\d+$"))
-    )
-    max_num = result.scalar()
-    if max_num:
-        next_val = int(max_num[1:]) + 1
-    else:
-        next_val = 1
-    return f"P{next_val:06d}"
 
 
 @router.get("/search", response_model=list[PatientResponse])
@@ -288,6 +277,70 @@ async def reactivate_patient(patient_id: int, db: AsyncSession = Depends(get_db)
     patient.is_active = True
     await db.commit()
     await db.refresh(patient)
+    return patient
+
+
+# ─── LINE の自動の返事を止める・動かす・連携を外す（正解 A12・A13） ───
+
+
+async def _patient_for_line_action(db: AsyncSession, patient_id: int, *, needs_line: bool) -> Patient:
+    patient = (await db.execute(select(Patient).where(Patient.id == patient_id))).scalar_one_or_none()
+    if not patient:
+        raise HTTPException(status_code=404, detail="患者が見つかりません")
+    if needs_line and not patient.line_id:
+        raise HTTPException(status_code=400, detail="この患者さんはLINEとつながっていません。画面を読み込み直してください")
+    return patient
+
+
+@router.post("/{patient_id}/line-autopilot-stop", response_model=PatientResponse)
+async def stop_line_autopilot(
+    patient_id: int,
+    db: AsyncSession = Depends(get_db),
+    _auth: dict = Depends(require_staff),
+    x_operator: Optional[str] = Header(None, alias="X-Operator"),
+):
+    """この患者さんのLINEへの自動の返事を止める（A8 と同じく何もしなくなる）"""
+    patient = await _patient_for_line_action(db, patient_id, needs_line=True)
+    if patient.line_autopilot_stopped:
+        return patient
+    await line_autopilot_stop.stop_auto_reply(db, patient)
+    await db.commit()
+    await db.refresh(patient)
+    await _safe_log_action(db, x_operator, "STOP_LINE_AUTOPILOT", patient_id)
+    return patient
+
+
+@router.post("/{patient_id}/line-autopilot-resume", response_model=PatientResponse)
+async def resume_line_autopilot(
+    patient_id: int,
+    db: AsyncSession = Depends(get_db),
+    _auth: dict = Depends(require_staff),
+    x_operator: Optional[str] = Header(None, alias="X-Operator"),
+):
+    """止めた自動の返事をもう一度動かす。止めたまま連携を外した人にも使う（止めは患者さんに付くため）"""
+    patient = await _patient_for_line_action(db, patient_id, needs_line=False)
+    if not patient.line_autopilot_stopped:
+        return patient
+    await line_autopilot_stop.resume_auto_reply(db, patient)
+    await db.commit()
+    await db.refresh(patient)
+    await _safe_log_action(db, x_operator, "RESUME_LINE_AUTOPILOT", patient_id)
+    return patient
+
+
+@router.post("/{patient_id}/line-unlink", response_model=PatientResponse)
+async def unlink_line(
+    patient_id: int,
+    db: AsyncSession = Depends(get_db),
+    _auth: dict = Depends(require_staff),
+    x_operator: Optional[str] = Header(None, alias="X-Operator"),
+):
+    """この患者さんからLINEを外す。新しいLINEで登録できるようになる（記録にLINEのIDは残さない）"""
+    patient = await _patient_for_line_action(db, patient_id, needs_line=True)
+    await line_autopilot_stop.unlink_line(db, patient)
+    await db.commit()
+    await db.refresh(patient)
+    await _safe_log_action(db, x_operator, "UNLINK_LINE", patient_id)
     return patient
 
 

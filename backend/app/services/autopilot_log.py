@@ -167,9 +167,9 @@ async def _begin(event: dict, db, setup_modes, setup_keyword: str | None) -> _Tu
         return None
     if event.get("type") == "message":
         message = event.get("message") or {}
-        if message.get("type") != "text":
-            return None
-        event_type, received = "text", message.get("text")
+        # 画像・スタンプなどは、何が来たか（種類）だけを残す。中身は残さない
+        event_type = str(message.get("type") or "unknown")[:20]
+        received = message.get("text") if event_type == "text" else None
     elif event.get("type") == "postback":
         event_type, received = "postback", (event.get("postback") or {}).get("data")
     else:

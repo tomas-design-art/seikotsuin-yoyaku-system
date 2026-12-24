@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.line_user_state import LineUserState
+from app.services.replaced_reservation import living_replacements
 from app.utils.datetime_jst import now_jst
 
 
@@ -140,9 +141,48 @@ async def get_user_mode(db: AsyncSession, line_user_id: str) -> str | None:
     return result.scalar_one_or_none()
 
 
+# 途中の手続きが、どの予約の話かを覚えている箱（下書きの中）。1件のものと、一覧のもの
+RESERVATION_NUMBER_KEYS = ("autopilot_cancel_reservation_id", "autopilot_change_reservation_id")
+RESERVATION_NUMBER_LIST_KEYS = (
+    "autopilot_cancel_candidate_ids",
+    "autopilot_change_candidate_ids",
+)
+# 取消の確認で見せた予約：1件目は autopilot_cancel_reservation_id、2件目から（番号と見せた日時）と案内しただけの予約はこの中
+CANCEL_ASKED_KEY = "autopilot_cancel_asked"
+
+
+async def _follow_replaced_reservations(db: AsyncSession, draft: dict) -> None:
+    """途中の手続きの予約が、担当の振替・変更の承認で別の予約に置き換わっていたら、下書きの番号を生きている予約に付け替える。
+
+    患者さんから見れば同じ予約が動いただけなので、予約表でドラッグして動かしたときと同じに続ける：日時などが変わって
+    いれば、今の予約を伝えて確認し直し、そのあとの「はい」で取り消す・動かす（正解 H1）。スタッフの操作の側では
+    付け替えない：その間に処理している1通が会話の行を押さえているので、画面を待たせるか、付け替えが漏れる
+    （どちらも Claude Code が決めたこと）。
+    """
+    singles = {key: int(draft[key]) for key in RESERVATION_NUMBER_KEYS if draft.get(key)}
+    lists = {key: [int(raw) for raw in draft[key]] for key in RESERVATION_NUMBER_LIST_KEYS if draft.get(key)}
+    asked = draft.get(CANCEL_ASKED_KEY) or {}
+    others = [(int(raw), shown) for raw, shown in asked.get("others") or []]
+    guided = [int(raw) for raw in asked.get("guided") or []]
+    replaced = await living_replacements(
+        db, {*singles.values(), *(one for ids in lists.values() for one in ids), *(one for one, _shown in others), *guided}
+    )
+    if replaced:
+        draft.update({key: replaced.get(one, one) for key, one in singles.items()})
+        draft.update({key: [replaced.get(one, one) for one in ids] for key, ids in lists.items()})
+        if others or guided:
+            draft[CANCEL_ASKED_KEY] = {
+                **asked,
+                "others": [[replaced.get(one, one), shown] for one, shown in others],
+                "guided": [replaced.get(one, one) for one in guided],
+            }
+
+
 async def get_user_state(db: AsyncSession, line_user_id: str) -> dict:
     state = await _get_or_create_state(db, line_user_id)
     context = _normalize_context(state.context_data)
+    if isinstance(context.get("draft"), dict):
+        await _follow_replaced_reservations(db, context["draft"])
     previous_activity = context.get("last_activity_at") or (state.updated_at.isoformat() if state.updated_at else None)
     result = {
         "line_user_id": line_user_id,
@@ -156,6 +196,25 @@ async def get_user_state(db: AsyncSession, line_user_id: str) -> dict:
     state.context_data = context
     await db.flush()
     return result
+
+
+async def peek_user_state(db: AsyncSession, line_user_id: str, *, wait_for_turn: bool = False) -> dict:
+    """会話の状態を読むだけ。無ければ作らず、最後に話した時刻も動かさない（get_user_state は両方する）。
+
+    wait_for_turn：同じ患者の前の受信をまだ処理しているなら、終わるのを待ってから、終わったあとの状態を読む。"""
+    query = select(LineUserState).where(LineUserState.line_user_id == line_user_id)
+    if wait_for_turn:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    state = (await db.execute(query)).scalar_one_or_none()
+    if state is None:
+        return {"mode": None, "context_data": {}, "last_activity_at": None}
+    context = _normalize_context(state.context_data)
+    return {
+        "mode": state.current_step,
+        "context_data": context,
+        "last_activity_at": context.get("last_activity_at")
+        or (state.updated_at.isoformat() if state.updated_at else None),
+    }
 
 
 async def reset_user_conversation(
@@ -182,6 +241,11 @@ async def reset_user_conversation(
     context["conversation_history"] = []
     context["last_activity_at"] = now_jst().isoformat()
     context.pop("request_id", None)
+    # 聞き返しの待ちと、出し直し用の最後の質問も、未確定の会話といっしょに捨てる
+    context.pop("last_prompt", None)
+    context.pop("last_prompt_reshown", None)
+    context.pop("i6_pending", None)
+    context.pop(STAFF_NOTICE_KEY, None)
     state.current_step = mode
     state.context_data = context
     await db.flush()
@@ -244,17 +308,27 @@ GREETED_ON_KEY = "last_greeted_on"
 FAILURE_KEY = "autopilot_failures"
 
 
+def _failures_within(context: dict, *, now: datetime, window: timedelta) -> int:
+    record = context.get(FAILURE_KEY) if isinstance(context.get(FAILURE_KEY), dict) else {}
+    try:
+        last = datetime.fromisoformat(str(record.get("at")))
+    except (TypeError, ValueError):
+        return 0
+    return int(record.get("count") or 0) if now - last <= window else 0
+
+
+async def autopilot_failures_within(db: AsyncSession, line_user_id: str, *, window: timedelta) -> int:
+    """いま数えている失敗の回数（数えない）。"""
+    state = await _get_or_create_state(db, line_user_id)
+    return _failures_within(_normalize_context(state.context_data), now=now_jst(), window=window)
+
+
 async def bump_autopilot_failures(db: AsyncSession, line_user_id: str, *, window: timedelta) -> int:
     """失敗を1回数えて、今回が何回目かを返す。前の失敗から window より空いていれば1回目に戻す。"""
     state = await _get_or_create_state(db, line_user_id)
     context = _normalize_context(state.context_data)
-    record = context.get(FAILURE_KEY) if isinstance(context.get(FAILURE_KEY), dict) else {}
     now = now_jst()
-    try:
-        last = datetime.fromisoformat(str(record.get("at")))
-    except (TypeError, ValueError):
-        last = None
-    count = int(record.get("count") or 0) if last and now - last <= window else 0
+    count = _failures_within(context, now=now, window=window)
     count += 1
     context[FAILURE_KEY] = {"count": count, "at": now.isoformat()}
     state.context_data = context
@@ -306,6 +380,16 @@ async def merge_user_draft(
     return merged
 
 
+# スタッフの知らせ（「LINEで知らせる」）を送ったあと、まだ会話の側で新しい質問をしていない印
+STAFF_NOTICE_KEY = "staff_notice_sent"
+
+
+async def mark_staff_notice(db: AsyncSession, line_user_id: str) -> None:
+    """会話の途中に、スタッフの知らせが届いた。次の「はい」は知らせへの返事かもしれない。会話が無ければ何もしない。"""
+    if (await peek_user_state(db, line_user_id))["mode"] is not None:
+        await set_context_value(db, line_user_id, STAFF_NOTICE_KEY, True)
+
+
 async def clear_user_draft(db: AsyncSession, line_user_id: str) -> None:
     result = await db.execute(
         select(LineUserState).where(LineUserState.line_user_id == line_user_id)
@@ -338,5 +422,19 @@ async def set_user_mode(
         context.pop("request_id", None)
 
     state.current_step = mode
+    state.context_data = context
+    await db.flush()
+
+
+async def set_context_value(db: AsyncSession, line_user_id: str, key: str, value) -> None:
+    """会話の箱（draft）の外に置く覚え書き。value が None なら消す。draft を作らない・変えない。"""
+    state = await _get_or_create_state(db, line_user_id)
+    context = _normalize_context(state.context_data)
+    if value is None:
+        if key not in context:
+            return
+        context.pop(key, None)
+    else:
+        context[key] = value
     state.context_data = context
     await db.flush()

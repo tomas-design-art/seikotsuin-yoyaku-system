@@ -171,7 +171,7 @@ async def _dispatch(sessions, event: dict, parse: dict | None) -> list[dict]:
         stack.enter_context(patch("app.services.line_reply.httpx.AsyncClient.post", new=fake_post))
         stack.enter_context(patch("app.api.line._get_line_display_name", new=AsyncMock(return_value="記録 太郎")))
         stack.enter_context(patch("app.api.line.parse_line_message", new=fake_parse))
-        stack.enter_context(patch("app.api.line.merge_debounced_message", new=lambda _uid, text: text))
+        stack.enter_context(patch("app.api.line.merge_debounced_message", new=lambda _uid, text, *_rest: text))
         stack.enter_context(patch("app.api.line.is_duplicate_message", new=lambda *_a, **_k: False))
         async with sessions() as db:
             await line._dispatch_line_event(event, db)

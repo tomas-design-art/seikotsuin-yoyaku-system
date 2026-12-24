@@ -22,6 +22,7 @@ from app.api.line import (
     _menu_duration_bounds,
     _is_valid_duration_for_menu,
 )
+from app.services.slot_guard import NoOpenPractitioner, bookable_practitioner_ids, booking_slots_held
 from app.services.slot_scorer import find_best_practitioner, score_candidates
 
 router = APIRouter(prefix="/api", tags=["web_reserve"])
@@ -182,10 +183,15 @@ async def web_reserve(body: WebReserveRequest, db: AsyncSession = Depends(get_db
     target_date = desired_dt.date()
     target_time = desired_dt.time().replace(second=0, microsecond=0)
 
-    practitioner, start_dt, end_dt, _, _ = await find_best_practitioner(
-        db, target_date, target_time, duration, prefer_director=True
-    )
-    if not practitioner:
+    # 選ばれうる担当の全員の枠を押さえてから選ぶ（同時に来た別の人と、同じ担当に入れない）
+    try:
+        async with booking_slots_held(db, practitioner_ids=await bookable_practitioner_ids(db)):
+            practitioner, start_dt, end_dt, _, _ = await find_best_practitioner(
+                db, target_date, target_time, duration, prefer_director=True
+            )
+            if not practitioner:
+                raise NoOpenPractitioner
+    except NoOpenPractitioner:
         scored = await score_candidates(db, target_date, target_time, duration, max_results=5)
         iso_alternatives = [
             datetime.combine(s.date, s.start_time, tzinfo=JST).isoformat()

@@ -17,6 +17,9 @@ interface ToastNotification {
   persistent: boolean;
 }
 
+// 時刻だけの id だと、同じ瞬間に届いた2件が同じ id になり、片方が消えるときに両方消える
+let toastSeq = 0;
+
 export function useNotification() {
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -53,7 +56,7 @@ export function useNotification() {
       type: 'info' | 'warning' | 'error' | 'incoming' = 'info',
       soundPatternId?: SoundPatternId
     ) => {
-      const id = Date.now().toString();
+      const id = `${Date.now()}-${toastSeq++}`;
       const persistent = type === 'error';
       setToasts((prev) => [...prev, { id, message, type, persistent }]);
       setUnreadCount((prev) => prev + 1);
