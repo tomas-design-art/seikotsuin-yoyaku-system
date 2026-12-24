@@ -48,7 +48,7 @@ from app.services.line_composer import (
     strip_greetings,
 )
 from app.services import (
-    autopilot_log, cancel_scope_words, change_draft, confirmation, entry_choice, offered_slots, open_price, party_request,
+    autopilot_log, cancel_scope_words, change_draft, clinic_faq, confirmation, entry_choice, offered_slots, open_price, party_request,
     setup_wish, shorten_offer, shown_slots,
 )
 from app.services.confirm_words import (
@@ -384,6 +384,17 @@ def _without_price_guidance(message: dict) -> dict:
     if not price or not isinstance(message.get("text"), str):
         return message
     return {**message, "text": message["text"].removeprefix(f"{price['text']}\n\n")}
+
+
+def _place_answer_first(answer: str, *, price: bool = True, waits: bool = False) -> None:
+    """質問への決まった答えを、次の返信の頭に置く（もう置いてある答えがあれば、その下に続ける）。waits は、伝えるまで「はい」を待つ料金の話。"""
+    placed = _PRICE_BESIDE_WISH.get() or {}
+    _PRICE_BESIDE_WISH.set({
+        "text": "\n\n".join(part for part in (placed.get("text"), answer) if part),
+        "sent": False,
+        "price": price or bool(placed.get("price")),
+        "open": waits or bool(placed.get("open")),
+    })
 
 
 def _say_before_reply(note: str) -> None:
@@ -9535,10 +9546,17 @@ async def _reply_identity_question(
 
 async def _answer_during_identity(db: AsyncSession, *, question: str, category: str | None) -> str:
     """本人確認の途中の質問への答え（正解 Q32・A32〜A35・A83・A84）。答えの事実は、いつもの質問と同じ所から取る。"""
+    clinic_answer = None
+    if category != RESERVATION_STATUS_CATEGORY and not (category == PRICE_CATEGORY and _PRICE_ASKED.search(question)):
+        # 院の案内の質問（「保険は使えますか」「駐車場はありますか」）。氏名・電話番号は伏せて読ませる
+        read = await parse_line_message(_redact_identity_control_text(question))
+        clinic_answer = clinic_faq.answer_for(clinic_faq.topics_asked(question, read)) or None
     if category == PRICE_CATEGORY:
-        return await build_price_guidance_message(db)
+        return clinic_answer or await build_price_guidance_message(db)
     if category == RESERVATION_STATUS_CATEGORY:
         return "\n".join(_no_reservation_found_plan().facts)
+    if clinic_answer:
+        return clinic_answer
     asked_date, asked_time = _extract_date_time(question)
     lengths = asked_lengths(question)
     parsed = {"date": asked_date, "time": asked_time, "duration_minutes": lengths[-1] if lengths else None}
@@ -10787,6 +10805,42 @@ def _without_a_misread_cancel(text: str, parsed: dict | None) -> dict | None:
     return parsed if _asks_to_cancel(beside, None) or _SAYS_CANNOT_COME.search(_joined_text(beside)) else {**parsed, "intent": "question"}
 
 
+async def _set_clinic_question_aside(
+    db: AsyncSession, text: str, parsed: dict | None, *, mode: str | None, draft: dict | None
+) -> tuple[str | None, str, dict | None]:
+    """院の案内の質問（駐車場・服装など）を受ける（正解 A84・Q27・A63）。返すのは、質問だけのときの答え・残りの文・読み取り。
+
+    どの質問かは AI が一覧から選び、答えの文は一覧のものだけを使う（clinic_faq）。ほかの用件（日時の希望・「はい」・取消・
+    料金や営業時間の質問など）も入っていれば、答えを次の返信の頭に置き、残りの文をいつもの処理に渡す（両方で1つの返信）。
+    「はい、駐車場はありますか？」の「はい」は、これまでどおり はい として受ける（D13）。
+    """
+    topics = clinic_faq.topics_asked(text, parsed)
+    if not topics or _BUTTON_ANSWER.get() or _requires_human_priority(parsed, text):
+        return None, text, parsed
+    answer = clinic_faq.answer_for(topics)
+    beside = clinic_faq.beside_the_question(text, topics)
+    if not beside:
+        return answer, text, parsed
+    wishes = await _wishes_beside_the_price(db, beside, parsed, mode=mode, draft=draft)
+    other_matter = (
+        wishes
+        or parsed.get("intent") in {"new", "change", "cancel"}
+        or (mode in _AUTOPILOT_BOOKING_MODES and parsed.get("polarity") in {"affirmative", "negative"})
+        or _is_late_notice(beside)
+        or _tells_early_arrival(beside)
+        or _asks_to_cancel(beside, None)
+        or open_price.asks_cancel_fee(beside)
+        or classify_question(beside) is not None
+    )
+    if not other_matter:
+        return answer, text, parsed
+    if parsed.get("intent") == "question" and wishes:
+        parsed = {**parsed, "intent": "change" if mode in _CHANGE_MODES or _has_change_intent(beside) else "new",
+                  "has_reservation_intent": True}
+    _place_answer_first(answer, price=False)
+    return None, beside, {**parsed, "needs_human": False}
+
+
 async def _set_price_question_aside(
     db: AsyncSession, text: str, parsed: dict | None, *, patient: Patient, mode: str | None, draft: dict | None
 ) -> tuple[str, dict | None]:
@@ -10824,7 +10878,7 @@ async def _set_price_question_aside(
         changing = mode in _CHANGE_MODES or _has_change_intent(beside or text)
         parsed = {**parsed, "intent": "change" if changing else "new", "has_reservation_intent": True, "needs_human": False}
     await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {patient.id}")
-    _PRICE_BESIDE_WISH.set({"text": "\n\n".join(answers), "sent": False, "open": confirming})
+    _place_answer_first("\n\n".join(answers), waits=confirming)
     return beside or text, parsed
 
 
@@ -13395,7 +13449,17 @@ async def _handle_text_message(event: dict, db: AsyncSession):
         await clear_recent_completed_booking(db, user_id)
         return
 
-    # キャンセル料がかかるかの質問（CD112・A84）。決まりが書かれていないので答えを作らず、医院への電話を案内する
+    # 院の案内の質問（駐車場・服装・支払い方法など。A84・院長 2026-12-24）。決まった答えを返し、今の質問を出し直す。
+    # ほかの用件と一緒なら、答えを次の返信の頭に置き、残りの文を下のいつもの処理で受ける
+    clinic_answer, text, parsed_intent = await _set_clinic_question_aside(
+        db, text, parsed_intent, mode=current_mode, draft=prev_draft
+    )
+    if clinic_answer:
+        await _answer_and_reshow_question(
+            db, user_id=user_id, reply_token=reply_token, answer=clinic_answer, mode=current_mode
+        )
+        return
+    # キャンセル料がかかるかの質問（CD112・A84）。院の決まりを決まった文で答える（院長 2026-12-24）
     if await _asks_only_the_cancel_fee(db, text, parsed_intent, mode=current_mode, draft=prev_draft):
         await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {line_patient.id}")
         await _answer_and_reshow_question(
@@ -18213,10 +18277,10 @@ async def _handle_entry_choice_reply(
     if not has_wish and (entry_choice.only_thanks(text) or needs_no_reply):
         return "replied"  # お礼・了解だけ。返信せず、2択はそのまま（A37・A43・A51）
     if has_wish:
-        if said != text and not _PRICE_BESIDE_WISH.get():
+        if said != text and not (_PRICE_BESIDE_WISH.get() or {}).get("price"):
             # 料金の決まった案内は、次に出す文の頭に置く（A63・B6）
             await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {patient.id}")
-            _PRICE_BESIDE_WISH.set({"text": await build_price_guidance_message(db), "sent": False})
+            _place_answer_first(await build_price_guidance_message(db))
         kept = entry_choice.fold(kept, said, parsed, fields, today)
         if told_limit or set(fields) <= {"anyone", "people"}:
             await _ask_entry_choice(db, user_id=user_id, reply_token=reply_token, patient=patient, kept=kept)

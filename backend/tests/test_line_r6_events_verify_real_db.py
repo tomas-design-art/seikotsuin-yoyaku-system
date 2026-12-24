@@ -167,7 +167,7 @@ async def test_the_price_question_starts_the_count_of_unclear_answers_again():
     assert "最初からやり直して" in _text(sent)
 
 
-# ─── 「キャンセル料」は質問で、取消の依頼ではない。答えは作らず、医院への電話を案内する（正解 CD112） ───
+# ─── 「キャンセル料」は質問で、取消の依頼ではない。院長が決めた文で答える（正解 CD112・B8） ───
 
 
 @pytest.mark.asyncio
