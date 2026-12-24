@@ -32,7 +32,7 @@ export default function AlertPopup({ toasts, onDismiss }: AlertPopupProps) {
             key={toast.id}
             className={`${bgColor} text-white px-4 py-3 rounded-lg shadow-lg flex items-start gap-2 animate-slide-in`}
           >
-            <span className="flex-1 text-sm">{toast.message}</span>
+            <span className="flex-1 text-sm whitespace-pre-line">{toast.message}</span>
             <button onClick={() => onDismiss(toast.id)} className="hover:opacity-75">
               <X size={16} />
             </button>

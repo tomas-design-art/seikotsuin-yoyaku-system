@@ -1,0 +1,254 @@
+"""LINE自動予約：院の案内の質問（駐車場・服装・支払い方法など）への決まった答え（正解 A84・CD112・院長 2026-12-24）。
+
+決めごと：
+  - 答えは院長が決めた文だけ。AI はどの質問かを一覧から選ぶだけで、文は書かない
+  - 手続きの途中なら、答えのあとに今の質問・確認・候補をそのまま出し直す。下書きも予約も動かさない（Q27）
+  - 予約の希望・「はい」・料金の質問などと一緒なら、両方に1つの返信で応える（A63・D13）
+  - 一覧に無い質問には答えを作らない
+"""
+from __future__ import annotations
+
+import pytest
+
+from app.agents.line_parser import LINE_PARSE_PROMPT, _normalize_result
+from app.api import line
+from app.services import clinic_faq
+from app.services.clinic_context import build_price_guidance_message
+from app.services.open_price import CANCEL_FEE_GUIDANCE
+from tests.test_line_change_buttons_real_db import _get, _reserve, _setup
+from tests.test_line_change_cancel_real_db import _buttons, _day, _patient, _set_state, _state, clinic
+from tests.test_line_confirm_and_buttons_real_db import _text, press, say
+from tests.test_line_menu_real_db import _reservations
+from tests.test_line_non_text_events_real_db import (
+    _asked_for_a_day, _choosing, _confirming, _idle, _same_conversation, _saved,
+)
+
+QUESTION = {"intent": "question", "has_reservation_intent": False}
+PARKING = "専用の駐車場はございません。お近くのコインパーキングをご利用ください。"
+
+
+def asks(topic: str, quote: str, **read) -> dict:
+    return {**QUESTION, "faq": [{"topic": topic, "quote": quote}], **read}
+
+
+# ─── 一覧と読み取り ───
+
+
+@pytest.mark.parametrize("topic, facts", [
+    ("access", ["戸越4-5-9", "戸越公園駅", "戸越駅", "徒歩5分"]),
+    ("insurance", ["急性の痛みやケガ"]),
+    ("insurance_card", ["マイナ保険証", "ご利用いただけません"]),
+    ("walk_in", ["予約優先です。"]),
+    ("first_visit_time", ["60〜90分"]),
+    ("pain", ["痛みを伴う", "強さは調節"]),
+    ("other_clinics", ["併用はできません"]),
+    ("coupon", ["回数券はございます", "スタッフ"]),
+    ("traffic_accident", ["窓口でのご負担はありません"]),
+    ("payment", ["クレジットカード", "電子マネー"]),
+    ("tax_deduction", ["医療費控除", "受付"]),
+    ("work_accident", ["ご自身で請求"]),
+    ("wheelchair", ["ベッドまで歩いて"]),
+    ("home_visit", ["対応しておりません"]),
+    ("last_reception", ["20:00", "18:00"]),
+    ("phone", ["お電話ください"]),
+])
+def test_each_answer_says_what_the_clinic_decided(topic, facts):
+    assert all(fact in clinic_faq.CLINIC_ANSWERS[topic].answer for fact in facts)
+
+
+def test_the_answers_never_state_an_amount():
+    assert not [topic for topic, item in clinic_faq.CLINIC_ANSWERS.items() if "円" in item.answer]
+
+
+def test_only_the_topics_on_the_list_are_taken_from_the_ai():
+    read = _normalize_result({"intent": "question", "faq": [
+        {"topic": "parking", "quote": "駐車場は？"}, {"topic": "parking", "quote": "車で行けますか"},
+        {"topic": "discount", "quote": "割引は？"}, "parking", {"topic": None}, {"topic": ["parking"]},
+    ]}, None, {"faq": [{"topic": "coupon", "quote": "回数券"}]})
+    assert read["faq"] == [{"topic": "parking", "quote": "駐車場は？"}]
+    for broken in (None, "parking", {"topic": "parking"}):
+        assert _normalize_result({"intent": "question", "faq": broken}, None, None)["faq"] == []
+
+
+def test_the_prompt_lists_every_topic():
+    assert "{faq_topics}" in LINE_PARSE_PROMPT
+    assert all(f"- {topic}: " in clinic_faq.topics_for_prompt() for topic in clinic_faq.CLINIC_ANSWERS)
+
+
+@pytest.mark.parametrize("text, quote, rest", [
+    ("駐車場はありますか？", "駐車場はありますか？", ""),
+    ("すみません、駐車場はありますか？", "駐車場はありますか", ""),
+    ("こんにちは！ちなみに駐車場はありますか？よろしくお願いします。", "駐車場はありますか？", ""),
+    ("はい、駐車場はありますか？", "駐車場はありますか？", "はい、"),
+    ("明日の15時でお願いします。駐車場はありますか？", "駐車場はありますか？", "明日の15時でお願いします。"),
+    ("明日の15時でお願いします。駐車場ありますか", "駐車場の有無", "明日の15時でお願いします。駐車場ありますか"),
+])
+def test_what_is_left_beside_the_question(text, quote, rest):
+    assert clinic_faq.beside_the_question(text, [{"topic": "parking", "quote": quote}]) == rest
+
+
+# ─── 質問だけ ───
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topic", list(clinic_faq.CLINIC_ANSWERS))
+async def test_a_question_alone_gets_the_decided_answer_word_for_word(topic):
+    words = "受付で聞けばよいのかもしれませんが、教えてください"
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        sent, _ = await say(sessions, uid, words, asks(topic, words))
+        after = await _saved(sessions, uid)
+
+    assert [m.get("text") for m in sent] == [clinic_faq.CLINIC_ANSWERS[topic].answer]
+    assert after["mode"] == "idle" and after["failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_two_questions_are_answered_in_one_reply():
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        sent, _ = await say(sessions, uid, "駐車場はありますか？カードは使えますか？", {**QUESTION, "faq": [
+            {"topic": "parking", "quote": "駐車場はありますか？"}, {"topic": "payment", "quote": "カードは使えますか？"},
+        ]})
+
+    assert len(sent) == 1 and PARKING in _text(sent) and "クレジットカード" in _text(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", [{}, {"intent": "other"}, {"needs_human": True}])
+@pytest.mark.parametrize("scene", [_confirming, _choosing, _asked_for_a_day])
+async def test_a_question_in_the_middle_brings_the_same_question_back(scene, read):
+    async with clinic() as (sessions, _ids):
+        uid, *_, asked = await scene(sessions)
+        before = await _saved(sessions, uid)
+        sent, _ = await say(sessions, uid, "駐車場はありますか？", asks("parking", "駐車場はありますか？", **read))
+        after = await _saved(sessions, uid)
+
+    assert sent[0]["text"] == PARKING and sent[1:] == asked[-1:], sent
+    _same_conversation(before, after)
+
+
+@pytest.mark.asyncio
+async def test_the_yes_after_the_answer_books():
+    async with clinic() as (sessions, _ids):
+        uid, patient_id, _asked = await _confirming(sessions)
+        sent, _ = await say(sessions, uid, "保険は使えますか？", asks("insurance", "保険は使えますか？"))
+        await press(sessions, uid, sent, "はい")
+        booked = await _reservations(sessions, patient_id)
+
+    assert [r.status for r in booked] == ["CONFIRMED"]
+
+
+@pytest.mark.asyncio
+async def test_a_question_while_cancelling_leaves_the_booking():
+    async with clinic() as (sessions, ids):
+        uid, patient_id = await _patient(sessions)
+        menus = await _setup(sessions)
+        rid = await _reserve(sessions, patient_id, ids["tokita"], _day(), "11:00", 60, menus["muscle"])
+        asked, _ = await say(sessions, uid, "キャンセルしたいです", {"intent": "cancel"})
+        sent, _ = await say(sessions, uid, "ちなみに予約なしでも行けますか？", asks("walk_in", "予約なしでも行けますか？"))
+        kept = await _get(sessions, rid)
+
+    assert sent[0]["text"].startswith("予約優先です。") and sent[1:] == asked[-1:]
+    assert kept.status == "CONFIRMED"
+
+
+# ─── ほかの用件と一緒 ───
+
+
+@pytest.mark.asyncio
+async def test_a_yes_beside_a_question_books_and_answers():
+    async with clinic() as (sessions, _ids):
+        uid, patient_id, _asked = await _confirming(sessions)
+        sent, _ = await say(sessions, uid, "はい、駐車場はありますか？",
+                            asks("parking", "駐車場はありますか？", polarity="affirmative"))
+        booked = await _reservations(sessions, patient_id)
+
+    assert [r.status for r in booked] == ["CONFIRMED"]
+    assert _text(sent).count(PARKING) == 1 and "確定" in _text(sent), _text(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["new", "question"])
+async def test_a_wish_beside_a_question_goes_on_with_the_answer(intent):
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        await _setup(sessions)
+        day = _day(9)
+        sent, _ = await say(
+            sessions, uid, f"{day.month}/{day.day}の15時から予約したいです。駐車場はありますか？",
+            asks("parking", "駐車場はありますか？", intent=intent, has_reservation_intent=True,
+                 date=day.isoformat(), time="15:00"),
+        )
+        after = await _saved(sessions, uid)
+
+    assert _text(sent).startswith(PARKING) and _text(sent).count(PARKING) == 1, _text(sent)
+    assert after["mode"] in line._CONFIRM_FORM_MODES.values() and [b["label"] for b in _buttons(sent)] == ["はい", "いいえ"]
+
+
+@pytest.mark.asyncio
+async def test_the_price_and_a_question_are_both_answered():
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        sent, _ = await say(sessions, uid, "保険は使えますか？料金はいくらですか？", asks("insurance", "保険は使えますか？"))
+        async with sessions() as db:
+            price = await build_price_guidance_message(db)
+
+    assert "各種健康保険" in _text(sent) and price in _text(sent)
+
+
+@pytest.mark.asyncio
+async def test_the_cancel_fee_and_a_question_are_both_answered():
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        sent, _ = await say(sessions, uid, "駐車場はありますか？キャンセル料はかかりますか？", asks("parking", "駐車場はありますか？"))
+
+    assert PARKING in _text(sent) and CANCEL_FEE_GUIDANCE in _text(sent)
+
+
+@pytest.mark.asyncio
+async def test_the_cancel_fee_alone_gets_the_rule_of_the_clinic():
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        sent, _ = await say(sessions, uid, "キャンセル料はかかりますか？", QUESTION)
+
+    assert [m.get("text") for m in sent] == [CANCEL_FEE_GUIDANCE]
+    assert "キャンセル料はかかりません" in CANCEL_FEE_GUIDANCE and "当日のご予約のみ" in CANCEL_FEE_GUIDANCE
+
+
+@pytest.mark.asyncio
+async def test_a_question_that_is_not_on_the_list_gets_no_made_up_answer():
+    async with clinic() as (sessions, _ids):
+        uid = await _idle(sessions)
+        sent, _ = await say(sessions, uid, "PayPayは使えますか？", {**QUESTION, "faq": []})
+
+    assert sent and not [t for t, item in clinic_faq.CLINIC_ANSWERS.items() if item.answer in _text(sent)]
+
+
+@pytest.mark.parametrize("text, kept", [
+    ("何時までやっていますか？", False), ("土曜は何時までですか", False), ("最終受付は何時ですか？", True), ("受付は何時まで？", True),
+])
+def test_the_opening_hours_are_not_answered_with_the_last_reception(text, kept):
+    """「何時までやっていますか」は、AI が最終受付と読んでも、予約ボードの営業時間で答える（A33）。"""
+    assert bool(clinic_faq.topics_asked(text, asks("last_reception", text))) is kept
+    assert clinic_faq.topics_asked("駐車場はありますか", asks("parking", "駐車場はありますか"))
+
+
+# ─── 本人確認の途中 ───
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, topic", [
+    ("駐車場はありますか？", "parking"), ("保険は使えますか？", "insurance"), ("予約なしでも大丈夫ですか？", "walk_in"),
+])
+async def test_a_question_before_the_name_is_answered_and_the_name_is_asked_again(words, topic):
+    uid = "U-faq-setup"
+    async with clinic() as (sessions, _ids):
+        await _setup(sessions)
+        await _set_state(sessions, uid, "autopilot_setup_name_phone", {})
+        sent, _ = await say(sessions, uid, words, asks(topic, words))
+        after = await _state(sessions, uid)
+
+    assert clinic_faq.CLINIC_ANSWERS[topic].answer in _text(sent), _text(sent)
+    assert "お名前" in _text(sent) and "電話番号" in _text(sent)
+    assert after["mode"] == "autopilot_setup_name_phone" and not after["draft"].get("setup_name")

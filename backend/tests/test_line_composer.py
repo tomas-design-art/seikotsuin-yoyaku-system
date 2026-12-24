@@ -161,3 +161,131 @@ def test_otsukaresama_and_konotabi_openings_count_as_the_greeting(message, expec
 
     assert has_opening_greeting(message) is True
     assert strip_opening_greeting(message) == expected
+
+
+def test_itsumo_otsukaresama_counts_as_the_greeting():
+    """「いつもお疲れ様です。」が2通目にも付いていた（2026-12-14 本番の複製のテスト・正解 B4）。"""
+    from app.services.line_composer import has_opening_greeting
+
+    message = "いつもお疲れ様です。こちらのご予約をどのようにご変更されますか？"
+    assert has_opening_greeting(message) is True
+    assert strip_opening_greeting(message) == "こちらのご予約をどのようにご変更されますか？"
+
+
+@pytest.mark.parametrize("message,expected", [
+    # 2026-12-14 本番の複製のテスト：頭でなく2文目以降に置かれた挨拶が、2通目以降にも残った（正解 B4）
+    ("ご連絡ありがとうございます。いつもお世話になっております。\n\n後のご予約の状況によっては、施術時間が短くなる場合がございます。",
+     "ご連絡ありがとうございます。\n\n後のご予約の状況によっては、施術時間が短くなる場合がございます。"),
+    ("承知いたしました。\n12/17(木) 13:00〜14:00（担当: 時田）のご予約ですね。\nいつもお疲れ様です。こちらのご予約をどのようにご変更されますか？",
+     "承知いたしました。\n12/17(木) 13:00〜14:00（担当: 時田）のご予約ですね。\nこちらのご予約をどのようにご変更されますか？"),
+    ("いつも当院をご利用いただき、ありがとうございます。\n\nご予約を確定しました。", "ご予約を確定しました。"),
+])
+def test_a_greeting_anywhere_in_the_reply_is_dropped_after_the_first_of_the_day(message, expected):
+    from app.services.line_composer import has_greeting, strip_greetings
+
+    assert has_greeting(message) is True
+    assert strip_greetings(message) == expected
+
+
+@pytest.mark.parametrize("message", [
+    "いつもの マッスルセラピー・60分・担当: 時田でよろしいですか？\nはい / いいえ",
+    "ご連絡ありがとうございます。ご予約を確定しました。",
+    "いつもお疲れ様です",  # 挨拶しか無い返信は消さない
+])
+def test_text_that_is_not_a_greeting_sentence_is_kept(message):
+    from app.services.line_composer import strip_greetings
+
+    assert strip_greetings(message) == message
+
+
+# ─────────────────────────────────────────────────────────────
+# 挨拶の語の前に、修飾語が付いた挨拶（2026-12-20 の通しのテスト S36・正解 B4）
+# ─────────────────────────────────────────────────────────────
+
+# 「いつも」の直後の語を並べて見ていたので、間に「大変」が入ると挨拶と数えなかった。
+# 「お世話になって（おります／います）」と「お疲れ様（です など）」で終わる1文は、前の修飾語に関わらず挨拶。
+_MODIFIED_GREETINGS = [
+    "いつも大変お世話になっております。",  # S36 の2通目に残った実物
+    "いつも本当にお世話になっております。",
+    "いつも、大変お世話になっております。",
+    "大変お世話になっております。",
+    "日頃より大変お世話になっております。",
+    "平素より大変お世話になっております。",
+    "こちらこそいつもお世話になっています！",
+    "見本 太郎様、いつも大変お世話になっております。",
+    "いつも大変お疲れ様です。",
+    "本日もお疲れさまです。",
+    "お仕事お疲れ様です。",
+    "お疲れ様でございます。",
+    "本日もお疲れ様でした。",
+]
+
+# 挨拶のあとに続く本文。どの文面でも、挨拶だけが落ちて本文は1文字も変わらない
+_BODIES = {
+    "予約の確認": "12/21(月) 13:00〜14:00（担当: 上田）\nこちらでご予約をお取りしてよろしいですか？\nはい / いいえ",
+    "予約確定": "ご予約を確定しました。\n2026/12/21 13:00〜14:00（担当: 上田）\nご来院をお待ちしております。",
+    "キャンセル": "ご予約をキャンセルしました。\n2026/12/21 13:00〜14:00（担当: 上田）\nまたのご利用をお待ちしております。",
+}
+
+
+@pytest.mark.parametrize("body", _BODIES.values(), ids=_BODIES.keys())
+@pytest.mark.parametrize("greeting", _MODIFIED_GREETINGS)
+def test_a_greeting_with_words_in_front_of_it_is_still_the_greeting(greeting, body):
+    """頭でも途中でも、その日の挨拶として数え、2通目以降では落とす。4つの判定がそろって同じに見る。"""
+    from app.services.line_composer import has_greeting, has_opening_greeting, strip_greetings
+
+    opening = f"{greeting}\n{body}"
+    assert has_greeting(opening) is True
+    assert strip_greetings(opening) == body
+    assert has_opening_greeting(opening) is True
+    assert strip_opening_greeting(opening) == body
+
+    middle = f"承知いたしました。{greeting}\n{body}"
+    assert has_greeting(middle) is True
+    assert strip_greetings(middle) == f"承知いたしました。\n{body}"
+
+
+def test_the_second_reply_of_s36_keeps_everything_but_the_greeting():
+    """S36 の2通目の実物。落とすのは「お世話になっております」の1文だけ（お礼の言い方は決め待ちなので残す）。"""
+    from app.services.line_composer import has_greeting, strip_greetings
+
+    rest = (
+        "ご予約のご希望をいただき、ありがとうございます。\n\n"
+        "12/21(月) 13:00〜14:00（担当: 上田）\n\nこちらでご予約をお取りしてよろしいですか？"
+    )
+    message = f"いつも大変お世話になっております。\n{rest}"
+    assert has_greeting(message) is True
+    assert strip_greetings(message) == rest
+
+
+@pytest.mark.parametrize("message", [
+    # 挨拶のあとに用件が続く1文。文ごと消すと用件が消え、挨拶だけ消すと「、12/21…」が残る
+    "いつも大変お世話になっております、12/21(月) 13:00〜でお取りします。\nよろしいですか？",
+    "いつも大変お世話になっておりますが、ご希望のお時間は何時でしょうか。\nご返信をお待ちしております。",
+    # 用件のあとに挨拶が続く1文。日時・担当の入った文は消さない
+    "12/21(月) 13:00〜14:00のご予約ですね、いつもお疲れ様です。\nどのようにご変更されますか？",
+    "時田でお探しします、いつも大変お世話になっております。\n少々お待ちください。",
+    # 挨拶の語を含むだけの文
+    "いつもの マッスルセラピー・60分・担当: 時田でよろしいですか？お疲れのところも丁寧に見ます。",
+    "お疲れの場所を教えてください。ご予約の時間をお取りします。",
+    # 挨拶に数えるかがまだ決まっていない言い方（オーナーの決め待ち）。広げない
+    "毎度お世話になっております。\nご予約の確認です。",
+    "いつも助かっております。\nご予約の確認です。",
+    "ご予約のご希望をいただき、ありがとうございます。\nご予約の確認です。",
+])
+def test_sentences_with_facts_or_undecided_wording_are_left_alone(message):
+    from app.services.line_composer import has_greeting, has_opening_greeting, strip_greetings
+
+    assert strip_greetings(message) == message
+    assert has_greeting(message) is False
+    assert strip_opening_greeting(message) == message
+    assert has_opening_greeting(message) is False
+
+
+@pytest.mark.parametrize("greeting", _MODIFIED_GREETINGS)
+def test_a_reply_that_is_only_a_modified_greeting_is_kept(greeting):
+    from app.services.line_composer import has_greeting, strip_greetings
+
+    assert strip_greetings(greeting) == greeting
+    assert strip_opening_greeting(greeting) == greeting
+    assert has_greeting(greeting) is False

@@ -10,6 +10,7 @@ import type {
   Menu,
   Reservation,
   ReservationCreate,
+  LineNoticeDraft,
   Setting,
   Notification,
   ReservationColor,
@@ -146,6 +147,12 @@ export const deactivatePatient = (id: number) =>
   api.post<Patient>(`/patients/${id}/deactivate`);
 export const reactivatePatient = (id: number) =>
   api.post<Patient>(`/patients/${id}/reactivate`);
+export const stopLineAutopilot = (id: number) =>
+  api.post<Patient>(`/patients/${id}/line-autopilot-stop`);
+export const resumeLineAutopilot = (id: number) =>
+  api.post<Patient>(`/patients/${id}/line-autopilot-resume`);
+export const unlinkLine = (id: number) =>
+  api.post<Patient>(`/patients/${id}/line-unlink`);
 export const purgePatient = (id: number, reason: string) =>
   api.post(`/patients/${id}/purge`, { reason });
 export const importPreview = (file: File) => {
@@ -220,7 +227,13 @@ export const changeApprove = (id: number) =>
 export const rescheduleReservation = (
   id: number,
   data: { new_start_time: string; new_end_time: string; new_practitioner_id?: number }
-) => api.post(`/reservations/${id}/reschedule`, data);
+) => api.post<Reservation>(`/reservations/${id}/reschedule`, data);
+
+export const getLineNotice = (id: number) =>
+  api.get<LineNoticeDraft>(`/reservations/${id}/line-notice`);
+
+export const sendLineNotice = (id: number, shown: Pick<LineNoticeDraft, 'text' | 'patient_id'>) =>
+  api.post(`/reservations/${id}/line-notice`, shown);
 
 export const getConflicts = () => api.get<Reservation[]>('/reservations/conflicts/');
 

@@ -16,6 +16,7 @@ from app.database import get_db
 from app.models.reservation import Reservation, parse_rpa_reservation_key, rpa_reservation_key
 from app.models.setting import Setting
 from app.services.audit_log_service import log_action
+from app.services.hotpepper_slot_notice import notify_slot_held_after_line_cancel, notify_slot_held_after_line_move
 from app.services.reservation_service import build_reservation_response
 from app.services.hold_expiration import scheduler
 from app.utils.datetime_jst import JST, now_jst
@@ -308,6 +309,8 @@ async def mark_synced(
             selectinload(Reservation.patient),
             selectinload(Reservation.practitioner),
         )
+        # LINE の変更・取消と同時でも、あとの方が先の方の結果を見る（動いた先の枠を、古い回の報告で押さえ済みにしない）
+        .with_for_update(key_share=True)
     )
     reservation = result.scalar_one_or_none()
     if not reservation:
@@ -325,11 +328,17 @@ async def mark_synced(
         logger.info(
             "hotpepper_mark_synced_stale key=%s current=%s", rpa_key, rpa_reservation_key(reservation)
         )
+        # LINE で動かされていたら、動かす前の枠がホットペッパー側で埋まったまま残る
+        if await notify_slot_held_after_line_move(db, reservation, reported_round):
+            await db.commit()
         return {
             "status": "stale",
             "reservation_id": reservation_id,
             "current_key": rpa_reservation_key(reservation),
         }
+    if synced_by_value == "rpa":
+        # 押さえている最中に LINE で取り消されていたら、枠が埋まったまま残る。押さえ済みにする前に見る（CD81）
+        await notify_slot_held_after_line_cancel(db, reservation_id)
     # rpa マーク済みなら上書きしない（rpa > human の優先度）
     if reservation.synced_by != "rpa":
         reservation.synced_by = synced_by_value

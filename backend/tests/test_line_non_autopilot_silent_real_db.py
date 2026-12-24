@@ -59,7 +59,7 @@ async def _deliver(sessions, event: dict, *, autopilot_switch: bool = True) -> d
         stack.enter_context(patch("httpx.AsyncClient.post", new=fake_post))
         stack.enter_context(patch("httpx.AsyncClient.get", new=fake_get))
         stack.enter_context(patch("app.api.line.parse_line_message", new=parse))
-        stack.enter_context(patch("app.api.line.merge_debounced_message", new=lambda _uid, text: text))
+        stack.enter_context(patch("app.api.line.merge_debounced_message", new=lambda _uid, text, *_rest: text))
         stack.enter_context(patch("app.api.line.is_duplicate_message", new=lambda *_a, **_k: False))
         async with sessions() as db:
             await line._dispatch_line_event(event, db)

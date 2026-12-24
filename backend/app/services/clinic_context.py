@@ -24,6 +24,7 @@ from app.models.practitioner import Practitioner
 from app.models.practitioner_unavailable_time import PractitionerUnavailableTime
 from app.models.setting import Setting
 from app.services.business_hours import get_business_hours_for_date
+from app.services.same_day_rule import LINE_MINUTE_STEP, format_earliest_start
 from app.services.schedule_service import is_practitioner_working
 from app.utils.datetime_jst import now_jst
 
@@ -208,7 +209,8 @@ async def _menu_facts(db: AsyncSession, floor: int) -> list[dict]:
             "is_duration_variable": bool(menu.is_duration_variable),
         }
         if menu.is_duration_variable:
-            entry["step_minutes"] = 10
+            # LINE の自動予約は施術時間を5分刻みで受ける（CD43）。登録の刻み（10分）ではない
+            entry["step_minutes"] = LINE_MINUTE_STEP
         facts.append(entry)
     return facts
 
@@ -250,6 +252,8 @@ async def build_clinic_context(
         return {
             "today": f"{today.isoformat()} {format_date_jp(today)}",
             "now_time": now.strftime("%H:%M"),
+            # 今日の予約は、受け取った時刻の15分後から（正解 A11）。AI が現在時刻から数えて話さないよう、事実として渡す
+            "same_day_earliest_start": format_earliest_start(now),
             "calendar": calendar,
             "closed_days": closed_days,
             "open_days": open_days,
@@ -270,6 +274,12 @@ def format_clinic_context_for_prompt(context: dict) -> str:
 
     lines: list[str] = []
     lines.append(f"今日: {context.get('today')} 現在時刻: {context.get('now_time')}")
+    earliest = context.get("same_day_earliest_start")
+    if earliest:
+        lines.append(
+            f"今日の予約は {earliest} 以降の枠だけ案内できる（それより前の時刻は、空いていても案内しない・取らない）。"
+            "案内する時刻は渡された候補の時刻だけを使い、現在時刻から数えて自分で時刻を作らない"
+        )
 
     closed = context.get("closed_days") or []
     if closed:
@@ -292,7 +302,7 @@ def format_clinic_context_for_prompt(context: dict) -> str:
         if menu.get("is_duration_variable"):
             menu_parts.append(
                 f"{menu['name']}（{menu['min_minutes']}〜{menu['max_minutes']}分・"
-                f"{menu.get('step_minutes', 10)}分単位で選択可）"
+                f"{menu.get('step_minutes', LINE_MINUTE_STEP)}分単位で選択可）"
             )
         else:
             menu_parts.append(f"{menu['name']}（{menu['min_minutes']}分）")

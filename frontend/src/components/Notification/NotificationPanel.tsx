@@ -55,6 +55,8 @@ export default function NotificationPanel({ onClose, dismissedIds }: Notificatio
 
   const EVENT_LABELS: Record<string, string> = {
     new_reservation: '新規予約',
+    reservation_changed: '予約の変更',
+    reservation_cancelled: '予約のキャンセル',
     conflict_detected: '競合検出',
     cancel_requested: 'キャンセル申請',
     change_requested: '変更申請',
@@ -64,6 +66,8 @@ export default function NotificationPanel({ onClose, dismissedIds }: Notificatio
     hold_expired: 'HOLD期限切れ',
     hotpepper_import: 'HP取込',
     line_proposal: 'LINE予約提案',
+    hotpepper_conflict: 'HP予約の重なり',
+    hotpepper_release_slot: 'HPの枠を空ける',
     hotpepper_cancel_remind: 'HPキャンセルリマインド',
     hotpepper_sync_reminder: 'HP押さえリマインド',
     hotpepper_sync_reminder_urgent: '【至急】HP押さえリマインド',

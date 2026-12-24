@@ -6,8 +6,12 @@ import time
 
 _DEBOUNCE_BUFFER: dict[str, dict] = {}
 _DEBOUNCE_SECONDS = 10
-_RECENT_MESSAGES: dict[tuple[str, str], float] = {}
+_RECENT_MESSAGES: dict[tuple[str, str, str], float] = {}
 _DEDUP_SECONDS = 8
+# LINE は再送でも webhookEventId を変えない。公式の資料も、重複は webhookEventId で見分けるよう書いている
+# （Messaging API「Redelivered webhooks」2026-12-14 確認）。再送は少し間をおいて来るので、1時間ぶん覚える。
+_RECENT_EVENT_IDS: dict[str, float] = {}
+_EVENT_ID_SECONDS = 60 * 60
 
 
 def _intent_hint(text: str) -> str | None:
@@ -41,19 +45,47 @@ def _should_merge(previous: str, current: str) -> bool:
     return bool(previous_intent or current_intent)
 
 
-def debounce_message(user_id: str, text: str) -> str | None:
-    """同一ユーザーの連続メッセージを統合し、古いドラフトだけを返す。"""
+def _merge_allowed(entry: dict, previous_text: str, text: str, received_at: float) -> bool:
+    """前の文と、いまの文を1つにまとめてよいか。
+
+    - 受け取った時刻の差で数える（読み取りの待ち時間で印が遅れても、間は変わらない）。
+    - 前の文への返事がすでに送られていたなら、その後に届いた文とはまとめない。
+      返事が済んだ文は履歴であって「今の文」ではない（B5：AIに会話の履歴を渡さない）。
+      返事の前に届いていた文なら、処理の順が後になっても（受け箱は1通ずつ順に処理する）まとめる。
+    """
+    if (received_at - entry["ts"]) >= _DEBOUNCE_SECONDS:
+        return False
+    replied_at = entry.get("replied_at")
+    if replied_at is not None and received_at >= replied_at:
+        return False
+    return _should_merge(previous_text, text)
+
+
+def debounce_message(user_id: str, text: str, received_at: float | None = None) -> str | None:
+    """同一ユーザーの連続メッセージを統合し、古いドラフトだけを返す。
+
+    received_at は、その文を受け取った時刻（エポック秒）。分からなければ今。
+    """
     now = time.time()
+    received = min(received_at, now) if received_at is not None else now
     entry = _DEBOUNCE_BUFFER.get(user_id)
 
-    if entry and (now - entry["ts"]) < _DEBOUNCE_SECONDS and _should_merge(entry["text"], text):
+    if entry and _merge_allowed(entry, entry["text"], text, received):
         entry["text"] = entry["text"] + "\n" + text
-        entry["ts"] = now
+        entry["ts"] = received
+        entry["replied_at"] = None  # 足した分への返事はまだ
         return None
 
     flushed = entry["text"] if entry else None
-    _DEBOUNCE_BUFFER[user_id] = {"text": text, "ts": now}
+    _DEBOUNCE_BUFFER[user_id] = {"text": text, "ts": received, "replied_at": None}
     return flushed
+
+
+def mark_replied(user_id: str, at: float | None = None) -> None:
+    """そのユーザーの、いま溜まっている文への返事を送ったことを覚える。以後に届く文とはまとめない。"""
+    entry = _DEBOUNCE_BUFFER.get(user_id)
+    if entry is not None and entry.get("replied_at") is None:
+        entry["replied_at"] = at if at is not None else time.time()
 
 
 def flush_debounce(user_id: str) -> str | None:
@@ -67,16 +99,31 @@ def clear_debounce(user_id: str) -> None:
     _DEBOUNCE_BUFFER.pop(user_id, None)
 
 
-def merge_debounced_message(user_id: str, text: str) -> str:
+def merge_debounced_message(user_id: str, text: str, received_at: float | None = None) -> str:
     """直近の分割送信を積み上げ、現在の解析対象本文を返す。"""
-    debounce_message(user_id, text)
+    debounce_message(user_id, text, received_at)
     entry = _DEBOUNCE_BUFFER.get(user_id)
     return str(entry["text"]) if entry else text
 
 
-def is_duplicate_message(user_id: str, text: str) -> bool:
-    """短時間に同じユーザー・同じ本文が再配信された場合は True を返す。"""
+def is_duplicate_message(user_id: str, text: str, *, event_id: str | None = None, scope: str | None = None) -> bool:
+    """同じ受信の再送、または短時間に同じユーザー・同じ本文が届いた場合は True を返す。
+
+    - event_id（webhookEventId）が前に来たものと同じなら、LINE の再送として捨てる。
+    - 本文で見分けるのは、同じ文やボタンの押し直しを1回にまとめるため。scope にボタンの種類
+      （どの確認への答えか）を入れると、別の確認への同じ「はい」を重複と見ない。
+      2026-12-14 本番の複製のテスト：いつもの の確認の［はい］から5秒後に押した、予約の確認の［はい］が
+      重複として捨てられ、返事も予約も出なかった（正解 H1）。
+    """
     now = time.time()
+    if event_id:
+        for seen_id, timestamp in list(_RECENT_EVENT_IDS.items()):
+            if now - timestamp > _EVENT_ID_SECONDS:
+                _RECENT_EVENT_IDS.pop(seen_id, None)
+        if event_id in _RECENT_EVENT_IDS:
+            return True
+        _RECENT_EVENT_IDS[event_id] = now
+
     normalized = re.sub(r"\s+", "", text or "")
     if not normalized:
         return False
@@ -85,7 +132,13 @@ def is_duplicate_message(user_id: str, text: str) -> bool:
     for key in expired:
         _RECENT_MESSAGES.pop(key, None)
 
-    key = (user_id, normalized)
+    key = (user_id, normalized, scope or "")
     last_seen = _RECENT_MESSAGES.get(key)
     _RECENT_MESSAGES[key] = now
     return last_seen is not None and now - last_seen <= _DEDUP_SECONDS
+
+
+def forget_messages(user_id: str) -> None:
+    """そのユーザーの「同じ本文」の印を消す。返事の前に止まった1通のやり直しを、1回目の自分と同じ文として捨てないため。"""
+    for key in [key for key in _RECENT_MESSAGES if key[0] == user_id]:
+        _RECENT_MESSAGES.pop(key, None)

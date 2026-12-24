@@ -126,3 +126,59 @@ def test_the_expected_slot_is_only_built_when_both_parts_are_known():
     assert confirmation.expected_slot("2026-09-07", "14:00") == {"date": "2026-09-07", "start": "14:00"}
     assert confirmation.expected_slot("2026-09-07", None) is None
     assert confirmation.expected_slot(None, "14:00") is None
+
+
+@pytest.mark.parametrize("text,parsed", [
+    ("14時でもいいですか？", {"polarity": "affirmative", "time": "14:00"}),
+    ("14時に電話してもいいですか", {"polarity": "affirmative", "time": "14:00"}),
+    ("14時からですよね？", {"polarity": "affirmative", "time": "14:00"}),
+    ("60分でもいいですか？", {"duration_minutes": 60}),
+    ("ええと、少し待ってください", {}),
+    ("えーっと", {}),
+    ("保険は使えますか？", {"polarity": "affirmative"}),
+    ("14時以外でお願いします", {"time": "14:00"}),
+    ("やっぱり変更しなくていいです", {}),
+    ("取り消さなくて大丈夫です", {}),
+])
+def test_asking_back_is_not_a_yes(text, parsed):
+    """尋ねているだけの文・考えている言葉・ほかを頼む文・しなくてよいと言う文で、予約を作らない・変えない（正解 D13：「はい」で取る）。
+
+    「14時からですよね？」「14時に電話してもいいですか」の「いいです」や、「ええと」の「ええ」が肯定の語に当たり、
+    予約が確定していた。
+    """
+    expected = {**_asked_about(), "duration_minutes": 60}
+    assert confirmation.read_answer(text, parsed, expected=expected) == confirmation.UNCLEAR
+
+
+@pytest.mark.parametrize("text", [
+    "はい、大丈夫です",
+    "それでいいです",
+    "お願いしてもいいですか",
+    "はい、14時からですよね",
+    "はい、大丈夫です。駐車場はありますか？",  # 「大丈夫です」だけでは はい と読まない（正解 Q36・CD84）。「はい」があれば はい
+    "ええ、お願いします",
+    "お願いできますか？",
+    "これで取ってもらえますか？",
+    "はい、お迎えは来なくて大丈夫です",
+    "はい、14時に伺いますからお願いします",
+])
+def test_a_consent_with_a_question_form_is_still_a_yes(text):
+    parsed = {"polarity": "affirmative"}
+    assert confirmation.read_answer(text, parsed, expected=_asked_about()) == confirmation.YES
+
+
+@pytest.mark.parametrize("text,value,expected", [
+    ("15時でお願いします", "15:00", True),
+    ("3時半がいいです", "15:30", True),
+    ("15時でもいいですか？", "15:00", True),
+    ("14時じゃなくて15時で", "15:00", True),
+    ("14時じゃなくて15時で", "14:00", False),
+    ("15時までに終わりますか", "15:00", False),
+    ("15時以降で", "15:00", False),
+    ("15時以外で", "15:00", False),
+    ("お願いします", "15:00", False),
+    ("15時でお願いします", "", False),
+])
+def test_whether_the_reply_asks_for_that_time(text, value, expected):
+    """範囲・終わり・除く言い方の時刻は、頼んだ開始時刻ではない（正解 D8・D10）。"""
+    assert confirmation.asks_for_time(text, value) is expected

@@ -5,6 +5,8 @@ import json
 import re
 from typing import Optional
 
+from app.services.clinic_faq import read_topics, topics_for_prompt
+from app.services.confirmation import says_hai
 from app.utils.datetime_jst import now_jst
 
 logger = logging.getLogger(__name__)
@@ -49,7 +51,7 @@ LINE_PARSE_PROMPT = """あなたは接骨院の熟練予約秘書AIです。患�
 {menu_list}
 
 出力JSON（全キー必須）:
-{{"intent":"new | change | cancel | question | other","has_reservation_intent":true,"name":null,"menu_hint":null,"practitioner":null,"date":null,"time":null,"current_date":null,"current_time":null,"duration_minutes":null,"constraints":[],"polarity":"affirmative | negative | none","confidence":"high | medium | low","needs_human":false,"conversation_goal":null,"reply_action":"reply | no_reply"}}
+{{"intent":"new | change | cancel | question | other","has_reservation_intent":true,"name":null,"menu_hint":null,"practitioner":null,"date":null,"time":null,"current_date":null,"current_time":null,"duration_minutes":null,"constraints":[],"polarity":"affirmative | negative | none","confidence":"high | medium | low","needs_human":false,"conversation_goal":null,"reply_action":"reply | no_reply","attendance":null,"faq":[]}}
 
 intent: new=新規予約/空き確認、change=日時変更、cancel=取消/行けない、other=お礼・雑談・相槌。
 question=院の情報を尋ねている。営業時間・休診日・料金・領収書に加え、**施術者の出勤や休みを尋ねる質問も question**。
@@ -69,6 +71,20 @@ polarity: 「大丈夫じゃない」「難しい」「無理」「やめてお�
 変更依頼では、既存予約の日時を current_date / current_time に入れ、新しい希望日時を date / time に入れる。
 duration_minutes は患者が明示した施術時間だけを入れる。推測で入れない。上記メニューの最低施術時間を下回る値は入れない。
 duration_flexible は患者が「短くてもよい」と明確に述べた場合だけ入れる。単に早い時間を希望しただけでは入れない。
+  例:「短い時間でもいいのでできませんか？」「短くしてもらえますか」→ duration_flexible。分数を言う「30分でもだめですか？」は duration_minutes=30（duration_flexible は入れない。空いている枠の確認なので intent は new）。
+attendance: 予約の来院に関わる連絡の「意味」だけを読む。単語の当てはめでは決めない。
+  "unsure"＝来院に支障がありそうだが、遅れる・行けない・時間を変えたいのどれとも言い切れない文。
+    例:「電車が止まってて間に合わないかも」「子どもが熱を出して」「その日ちょっと厳しくなりました」「行けないかもしれない・体調が悪い」
+    （「10分遅れます」「キャンセルしたい」「時間を変えたい」のように、何をしたいか言い切っている文は入れない）。
+  "unsure_absent"＝上のうち、行けない様子（体調不良・どうしても都合がつかない等）がはっきり読める文。例:「行けないかもしれない」「体調が悪くて」
+  "ok"＝前に伝えた支障が解消して予定どおり行ける、と言っている文。例:「やっぱり予定どおり行けます」「大丈夫そうです」
+  どちらでもなければ null。
+faq: 院の案内を尋ねる質問が入っているとき、下の一覧から当てはまるものだけを {{"topic":"一覧の英語名","quote":"メッセージの中の、その質問の部分をそのまま抜き出した文字"}} で入れる。
+  言い回しや言語に関係なく、意味で選ぶ。一覧に無い質問・金額を尋ねる質問・キャンセル料の質問は入れない。無ければ []。
+  quote には、その質問だけを一字一句そのまま入れる。「はい」・日時の希望・あいさつなど、質問ではない部分は含めない。
+  質問ではなく、希望や事情として言っているだけの文（「保険でお願いします」「子どもが熱を出して」「駐車場を探しているので遅れます」）は入れない。
+  「何時までやっていますか」は営業時間、「女性の先生はいますか」は先生の質問なので、入れない。
+{faq_topics}
 name は患者の自己申告だけ。クレーム、緊急性の高い痛み、領収書・保険・料金の個別相談は needs_human=true。
 conversation_goal は、直近の会話と今回の発言を踏まえて、次の返信で患者に何を自然に確認・案内すべきかを日本語で短く書く。
 これは患者へそのまま送る文章ではない。必要な日時・メニュー・候補が足りない場合も、何を聞くべきかは会話の流れからあなたが決める。
@@ -301,7 +317,7 @@ def _rule_polarity(message: str) -> str:
     text = message.lower()
     if re.search(r"大丈夫じゃない|難しい|無理|いや|いいえ|やめ|だめ|ちがう", text):
         return "negative"
-    if re.search(r"はい|うん|おけ|オッケー|それで|大丈夫です|お願いします|おねがい", text):
+    if says_hai(text) or re.search(r"うん|おけ|オッケー|それで|大丈夫です(?!か)|お願いします|おねがい", text):
         return "affirmative"
     return "none"
 
@@ -329,7 +345,11 @@ def _rule_constraints(message: str) -> list[str]:
         constraints.append("earlier")
     if re.search(r"もっと遅|遅めの時間|遅い時間|もう少し遅", message):
         constraints.append("later")
-    if re.search(r"短くなっても|短くても|短めでも|時間は短く", message):
+    # 分数を言わずに「短くてもいい」と言う言い方（正解 D17・CD42）。AI が落としても規則で拾う。
+    # 「30分でもだめですか」のように分数を言う形は、分数として読むので duration_flexible にしない。
+    if re.search(
+        r"短くなっても|短くても|短めでも|時間は短く|短い時間|短時間|短くして|短くしたい|もう少し短|少し短", message
+    ):
         constraints.append("duration_flexible")
     weekday_map = {"月": "mon", "火": "tue", "水": "wed", "木": "thu", "金": "fri", "土": "sat", "日": "sun"}
     if match := re.search(r"([月火水木金土日])曜以外", message):
@@ -450,9 +470,12 @@ def _normalize_result(parsed: dict, profile_name: str | None, previous: dict | N
     result["polarity"] = result.get("polarity") if result.get("polarity") in {"affirmative", "negative", "none"} else "none"
     result["confidence"] = result.get("confidence") if result.get("confidence") in {"high", "medium", "low"} else "medium"
     result["needs_human"] = bool(result.get("needs_human"))
+    result["faq"] = read_topics(parsed.get("faq"))
     goal = result.get("conversation_goal")
     result["conversation_goal"] = str(goal).strip()[:240] if isinstance(goal, str) and goal.strip() else None
     result["reply_action"] = result.get("reply_action") if result.get("reply_action") in {"reply", "no_reply"} else "reply"
+    # 来院に支障があるが何をしたいか言い切れない文（正解 I6）。意味は AI が読み、値はこの2つだけ受ける
+    result["attendance"] = result.get("attendance") if isinstance(result.get("attendance"), str) and result.get("attendance") in {"unsure", "unsure_absent", "ok"} else None
     result["constraints"] = _mirror_fields_into_constraints(result)
     result["missing_fields"] = _compute_missing_fields(result)
     return result
@@ -654,12 +677,13 @@ async def _ai_parse(
                                      clinic_block=format_clinic_context_for_prompt(clinic_context or {}),
                                      history_block=_format_history_for_prompt(recent_history),
                                      conversation_state=json.dumps(conversation_state or {}, ensure_ascii=False, default=str),
+                                     faq_topics=topics_for_prompt(),
                                      menu_list="\n".join(f"- {name}" for name in menu_names or []) or "- 未登録",
                                  )}
                     ],
                 }
             ],
-            "generationConfig": {"temperature": 0, "maxOutputTokens": 512},
+            "generationConfig": {"temperature": 0, "maxOutputTokens": 768},
         }
 
         async with httpx.AsyncClient() as client:

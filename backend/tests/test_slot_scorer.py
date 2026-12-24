@@ -460,3 +460,182 @@ async def test_without_preferred_first_the_candidates_stay_in_time_order(monkeyp
 
     starts = [r.start_time for r in results]
     assert starts == sorted(starts)
+
+
+# ─── 今日は受け取った時刻の15分後から（正解 A11・オーナー 2026-12-19） ───
+
+
+def _one_practitioner_day(monkeypatch, *, reservations=None, unavailable=None, work=(600, 1260)):
+    prac = SimpleNamespace(id=1, name="時田", role="施術者", display_order=1)
+    day_infos = [slot_scorer._DayInfo(prac, True, reservations or [], unavailable or [], work[0], work[1])]
+    db, fake_bh, fake_load = _make_candidate_db(day_infos)
+    monkeypatch.setattr(slot_scorer, "get_business_hours_for_date", fake_bh)
+    monkeypatch.setattr(slot_scorer, "_load_day_infos", fake_load)
+    return db
+
+
+def _starts(results):
+    return [r.start_time.hour * 60 + r.start_time.minute for r in results]
+
+
+@pytest.mark.asyncio
+async def test_same_day_candidates_start_15_minutes_after_now(monkeypatch):
+    """10:15 に受け取ったら、案内する最早は 10:30。10:15〜10:25 の開始は出さない。10:30 ちょうどは出す。"""
+    db = _one_practitioner_day(monkeypatch)
+    fixed_now = datetime(2026, 9, 4, 10, 15, tzinfo=JST)
+    monkeypatch.setattr(slot_scorer, "now_jst", lambda: fixed_now)
+
+    results = await slot_scorer.build_same_day_candidates(
+        db, fixed_now.date(), time(10, 0), 60, max_results=3,
+    )
+    starts = _starts(results)
+    assert starts, "15分後より後に空きがあるのに候補が出ていない"
+    assert min(starts) == 10 * 60 + 30, starts
+    assert not any(10 * 60 + 15 <= s < 10 * 60 + 30 for s in starts)
+
+
+@pytest.mark.asyncio
+async def test_slot_14_minutes_ahead_is_not_offered_but_15_is(monkeypatch):
+    """境界の取り違えを止める。10:16 受信：10:30 は14分後なので出さず、5分刻みで 10:35 から。10:15 受信：10:30 から。"""
+    db = _one_practitioner_day(monkeypatch)
+
+    at_1016 = datetime(2026, 9, 4, 10, 16, 0, tzinfo=JST)
+    monkeypatch.setattr(slot_scorer, "now_jst", lambda: at_1016)
+    results = await slot_scorer.build_same_day_candidates(db, at_1016.date(), time(10, 0), 60, max_results=3)
+    assert min(_starts(results)) == 10 * 60 + 35
+
+    at_1015 = datetime(2026, 9, 4, 10, 15, 0, tzinfo=JST)
+    monkeypatch.setattr(slot_scorer, "now_jst", lambda: at_1015)
+    results = await slot_scorer.build_same_day_candidates(db, at_1015.date(), time(10, 0), 60, max_results=3)
+    assert min(_starts(results)) == 10 * 60 + 30
+
+
+@pytest.mark.asyncio
+async def test_seconds_are_not_counted_when_taking_the_lead(monkeypatch):
+    """10:15:40 に受け取っても、数えるのは分まで（CD19）。最早は 10:30。"""
+    db = _one_practitioner_day(monkeypatch)
+    fixed_now = datetime(2026, 9, 4, 10, 15, 40, tzinfo=JST)
+    monkeypatch.setattr(slot_scorer, "now_jst", lambda: fixed_now)
+    results = await slot_scorer.build_same_day_candidates(db, fixed_now.date(), time(10, 0), 60, max_results=3)
+    assert min(_starts(results)) == 10 * 60 + 30
+
+
+@pytest.mark.asyncio
+async def test_lead_pushing_past_closing_returns_no_candidates(monkeypatch):
+    """閉院21:00。最早の開始から施術が閉院を越えるなら出さない。"""
+    db = _one_practitioner_day(monkeypatch)
+
+    def at(h, m):
+        moment = datetime(2026, 9, 4, h, m, tzinfo=JST)
+        monkeypatch.setattr(slot_scorer, "now_jst", lambda: moment)
+        return moment
+
+    moment = at(20, 50)
+    assert await slot_scorer.build_same_day_candidates(db, moment.date(), time(20, 0), 20, max_results=3) == []
+    moment = at(20, 26)
+    assert await slot_scorer.build_same_day_candidates(db, moment.date(), time(20, 0), 20, max_results=3) == []
+    moment = at(20, 25)
+    only = await slot_scorer.build_same_day_candidates(db, moment.date(), time(20, 0), 20, max_results=3)
+    assert _starts(only) == [20 * 60 + 40]
+    moment = at(19, 45)
+    sixty = await slot_scorer.build_same_day_candidates(db, moment.date(), time(19, 0), 60, max_results=3)
+    assert _starts(sixty) == [20 * 60]  # 20:00〜21:00 がちょうど収まる最後
+    moment = at(19, 46)  # 20:01 → 5分刻みで 20:05〜21:05 になり閉院を越える
+    assert await slot_scorer.build_same_day_candidates(db, moment.date(), time(19, 0), 60, max_results=3) == []
+
+
+@pytest.mark.asyncio
+async def test_unavailable_time_blocks_the_earliest_slot_too(monkeypatch):
+    """10:30〜11:30 が不在時間（枠オサエ・時間休・休暇のどれでも同じ）なら、最早の 10:30 は出さず 11:30 から（D15）。"""
+    db = _one_practitioner_day(monkeypatch, unavailable=[(630, 690)])
+    fixed_now = datetime(2026, 9, 4, 10, 15, tzinfo=JST)
+    monkeypatch.setattr(slot_scorer, "now_jst", lambda: fixed_now)
+    results = await slot_scorer.build_same_day_candidates(db, fixed_now.date(), time(10, 0), 60, max_results=3)
+    assert min(_starts(results)) == 11 * 60 + 30
+
+
+@pytest.mark.asyncio
+async def test_tomorrow_is_not_cut_by_the_lead(monkeypatch):
+    db = _one_practitioner_day(monkeypatch)
+    fixed_now = datetime(2026, 9, 4, 10, 15, tzinfo=JST)
+    monkeypatch.setattr(slot_scorer, "now_jst", lambda: fixed_now)
+    results = await slot_scorer.build_same_day_candidates(
+        db, date(2026, 9, 5), time(10, 0), 60, max_results=3,
+    )
+    assert min(_starts(results)) == 10 * 60
+
+
+@pytest.mark.asyncio
+async def test_exact_time_inside_the_lead_is_not_accepted_for_line_only(monkeypatch):
+    """LINE 専用の包みは、15分より前の時刻を受けない。元の find_best_practitioner（HP予約・Web チャット）は変えない。"""
+    prac = SimpleNamespace(id=1, name="時田", role="施術者", display_order=1)
+    day_infos = [slot_scorer._DayInfo(prac, True, [], [], 600, 1260)]
+    db, fake_bh, fake_load = _make_candidate_db(day_infos)
+    monkeypatch.setattr(slot_scorer, "get_business_hours_for_date", fake_bh)
+    monkeypatch.setattr(slot_scorer, "_load_day_infos", fake_load)
+
+    async def no_conflict(*_a, **_k):
+        return []
+
+    monkeypatch.setattr(slot_scorer, "check_conflict", no_conflict)
+    now = datetime(2026, 9, 4, 10, 0, tzinfo=JST)
+    monkeypatch.setattr(slot_scorer, "now_jst", lambda: now)
+    today = now.date()
+
+    too_soon, *_ = await slot_scorer.find_best_practitioner_for_line(db, today, time(10, 10), 60)
+    assert too_soon is None
+    exactly, *_ = await slot_scorer.find_best_practitioner_for_line(db, today, time(10, 15), 60)
+    assert exactly is not None
+    past, *_ = await slot_scorer.find_best_practitioner_for_line(db, today, time(9, 30), 60)
+    assert past is None
+    tomorrow, *_ = await slot_scorer.find_best_practitioner_for_line(db, date(2026, 9, 5), time(10, 10), 60)
+    assert tomorrow is not None
+
+    # 元の関数は変えない（HP予約・Web チャットはこれまでどおり）
+    plain, *_ = await slot_scorer.find_best_practitioner(db, today, time(10, 10), 60)
+    assert plain is not None
+
+
+@pytest.mark.asyncio
+async def test_line_wrapper_lets_a_change_keep_its_own_start(monkeypatch):
+    """動かそうとしている予約の開始と同じ時刻は、近くても当てない（メニュー・担当だけの変更）。
+    いまより前倒しの開始は当てる。遅らせる（過ぎていない）開始は当てない。"""
+    prac = SimpleNamespace(id=1, name="時田", role="施術者", display_order=1)
+    day_infos = [slot_scorer._DayInfo(prac, True, [], [], 600, 1260)]
+    db, fake_bh, fake_load = _make_candidate_db(day_infos)
+    monkeypatch.setattr(slot_scorer, "get_business_hours_for_date", fake_bh)
+    monkeypatch.setattr(slot_scorer, "_load_day_infos", fake_load)
+
+    async def no_conflict(*_a, **_k):
+        return []
+
+    monkeypatch.setattr(slot_scorer, "check_conflict", no_conflict)
+    now = datetime(2026, 9, 4, 10, 0, tzinfo=JST)
+    monkeypatch.setattr(slot_scorer, "now_jst", lambda: now)
+    own_start = datetime(2026, 9, 4, 10, 20, tzinfo=JST)
+
+    same, *_ = await slot_scorer.find_best_practitioner_for_line(
+        db, now.date(), time(10, 20), 60, current_start=own_start,
+    )
+    assert same is not None
+    earlier, *_ = await slot_scorer.find_best_practitioner_for_line(
+        db, now.date(), time(10, 5), 60, current_start=own_start,
+    )
+    assert earlier is None
+    later, *_ = await slot_scorer.find_best_practitioner_for_line(
+        db, now.date(), time(10, 25), 60, current_start=own_start,
+    )
+    assert later is not None
+
+
+@pytest.mark.asyncio
+async def test_day_availability_summary_starts_at_the_earliest_start_today(monkeypatch):
+    """Gemini へ渡す今日の空き全体像も、候補と同じ下限（10:30）。明日は終日のまま。"""
+    db = _one_practitioner_day(monkeypatch)
+    now = datetime(2026, 9, 4, 10, 15, tzinfo=JST)
+    monkeypatch.setattr(slot_scorer, "now_jst", lambda: now)
+
+    today = await slot_scorer.build_day_availability_summary(db, now.date(), 60)
+    assert today["practitioners"][0]["open_blocks"] == ["10:30〜21:00"]
+    tomorrow = await slot_scorer.build_day_availability_summary(db, date(2026, 9, 5), 60)
+    assert tomorrow["practitioners"][0]["open_blocks"] == ["10:00〜21:00"]

@@ -30,6 +30,11 @@ const ACTION_LABELS: Record<string, string> = {
     CREATE_SCHEDULE_OVERRIDE: '⚠ 臨時休み/出勤 登録',
     UPDATE_SCHEDULE_OVERRIDE: '臨時休み/出勤 更新',
     DELETE_SCHEDULE_OVERRIDE: '臨時休み/出勤 削除',
+    STOP_LINE_AUTOPILOT: 'LINE 自動の返事を止めた',
+    RESUME_LINE_AUTOPILOT: 'LINE 自動の返事を動かした',
+    UNLINK_LINE: 'LINEの連携を外した',
+    NOTIFY_BY_LINE: 'LINEで予約を知らせた',
+    NOTIFY_BY_LINE_FAILED: 'LINEで予約を知らせられなかった',
 };
 
 function actionLabel(action: string): string {

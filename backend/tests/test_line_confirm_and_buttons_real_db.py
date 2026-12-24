@@ -50,7 +50,7 @@ async def _deliver(sessions, event: dict, parse: dict | None) -> tuple[list[dict
         stack.enter_context(patch("app.services.line_reply.httpx.AsyncClient.post", new=fake_post))
         stack.enter_context(patch("app.api.line._get_line_display_name", new=AsyncMock(return_value="記録 太郎")))
         stack.enter_context(patch("app.api.line.parse_line_message", new=reader))
-        stack.enter_context(patch("app.api.line.merge_debounced_message", new=lambda _uid, text: text))
+        stack.enter_context(patch("app.api.line.merge_debounced_message", new=lambda _uid, text, *_rest: text))
         stack.enter_context(patch("app.api.line.is_duplicate_message", new=lambda *_a, **_k: False))
         async with sessions() as db:
             await line._dispatch_line_event(event, db)
@@ -168,7 +168,8 @@ async def test_the_no_button_on_a_change_asks_what_to_change_without_asking_the_
         uid, patient_id = await _patient(sessions)
         menus = await _setup(sessions)
         own = await _reserve(sessions, patient_id, ids["tokita"], day, "16:30", 60, menus["muscle"], menus["self_pay_color"])
-        sent, _ = await say(sessions, uid, "施術時間を30分にしてもらえますか", {"intent": "change", "duration_minutes": 30})
+        # 「予約の」と言う＝変更の言葉がある文（分数だけの文は、先に新しい予約か変更かを聞く。正解 Q21・IN15・A18）
+        sent, _ = await say(sessions, uid, "予約の施術時間を30分にしてもらえますか", {"intent": "change", "duration_minutes": 30})
         assert (await _state(sessions, uid))["mode"] == "autopilot_change_confirm"
 
         after, asked = await press(sessions, uid, sent, "いいえ", _MISREAD)
