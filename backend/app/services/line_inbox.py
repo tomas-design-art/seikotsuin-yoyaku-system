@@ -88,16 +88,10 @@ async def enqueue_events(db: AsyncSession, events: list[dict]) -> int:
     return queued
 
 
-async def claim_pending_events(db: AsyncSession, limit: int = 20) -> list[dict]:
-    """未処理イベントを取得し、処理中として記録する。
-
-    複数のschedulerが同時に動いても、同じ行を二重に持ち出さない。
-    同じ患者の古いイベントが未完了なら、後続はまだ持ち出さない。
-    処理途中で落ちた行も一定時間後に拾い直す。timestamp 順に並べるのは、
-    再送で受信順とイベント発生順がずれることがあるため。
-    """
+async def give_up_exhausted_events(db: AsyncSession) -> list[str]:
+    """やり直しの上限まで、処理の途中で止まった1通を failed にし、その送り主を返す。"""
     stale_before = now_jst() - timedelta(minutes=STALE_PROCESSING_MINUTES)
-    await db.execute(
+    result = await db.execute(
         update(LineWebhookEvent)
         .where(
             or_(
@@ -113,7 +107,21 @@ async def claim_pending_events(db: AsyncSession, limit: int = 20) -> list[dict]:
             last_error="retry limit reached before completion",
             updated_at=now_jst(),
         )
+        .returning(LineWebhookEvent.line_user_id)
     )
+    return [user_id for user_id in result.scalars().all() if user_id]
+
+
+async def claim_pending_events(db: AsyncSession, limit: int = 20) -> list[dict]:
+    """未処理イベントを取得し、処理中として記録する。
+
+    複数のschedulerが同時に動いても、同じ行を二重に持ち出さない。
+    同じ患者の古いイベントが未完了なら、後続はまだ持ち出さない。
+    処理途中で落ちた行も一定時間後に拾い直す。timestamp 順に並べるのは、
+    再送で受信順とイベント発生順がずれることがあるため。
+    """
+    stale_before = now_jst() - timedelta(minutes=STALE_PROCESSING_MINUTES)
+    await give_up_exhausted_events(db)
     predecessor = aliased(LineWebhookEvent)
     active_processor = aliased(LineWebhookEvent)
     event_order = func.coalesce(LineWebhookEvent.event_timestamp, _MISSING_EVENT_TIMESTAMP)

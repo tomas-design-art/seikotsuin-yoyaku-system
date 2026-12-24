@@ -27,6 +27,10 @@ export interface Patient {
   phone: string | null;
   email: string | null;
   line_id: string | null;
+  /** LINE とつながっているか */
+  line_linked: boolean;
+  /** スタッフが自動の返事を止めているか */
+  line_autopilot_stopped: boolean;
   notes: string | null;
   is_active: boolean;
   default_menu_id: number | null;
@@ -86,6 +90,7 @@ export interface PatientBrief {
   id: number;
   name: string;
   patient_number: string | null;
+  line_linked: boolean;
 }
 
 export interface MenuPriceTier {
@@ -174,6 +179,14 @@ export interface Reservation {
   series_info: SeriesInfoBrief | null;
   created_at: string;
   updated_at: string;
+}
+
+/** ［LINEで知らせる］で送る文の下書きと、送る先の患者さん。同じ内容を知らせてあれば、その日時 */
+export interface LineNoticeDraft {
+  text: string;
+  already_sent_at: string | null;
+  patient_id: number;
+  patient_name: string;
 }
 
 export interface ReservationCreate {

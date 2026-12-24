@@ -16,6 +16,7 @@ from app.api.auth import require_staff
 from app.models.patient import Patient
 from app.schemas.patient import _normalize_phone, _normalize_name, build_name
 from app.api.patients import _generate_patient_number, _normalize_for_compare
+from app.services.slot_guard import lock_patient_numbers
 
 router = APIRouter(prefix="/api/patients/import", tags=["patient-import"])
 
@@ -387,6 +388,9 @@ async def import_execute(
     error_count = 0
     duplicates: list[dict] = []
     errors: list[dict] = []
+
+    # 登録済みの人の更新と新しい人の採番を1つの取引で行うので、行を書く前に採番の鍵を取る（slot_guard の取る順）
+    await lock_patient_numbers(db)
 
     row_num = 0
     for row in data:

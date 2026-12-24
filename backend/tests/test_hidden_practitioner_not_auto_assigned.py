@@ -34,7 +34,7 @@ async def _seed(sessions) -> dict[str, int]:
 def everyone_is_free(monkeypatch):
     """勤務と空きの判定は全員「空いている」にして、誰が候補に上がるかだけを見る。"""
 
-    async def always_available(db, practitioner_id, start_time, end_time):
+    async def always_available(db, practitioner_id, start_time, end_time, exclude_reservation_id=None):
         return True
 
     monkeypatch.setattr(hotpepper_mail, "_is_practitioner_available", always_available)

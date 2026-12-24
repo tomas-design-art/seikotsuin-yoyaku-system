@@ -32,6 +32,8 @@ async def expire_holds():
                 Reservation.status == "HOLD",
                 Reservation.hold_expires_at < now,
             )
+            # 読んでから書くまでの間に確定・承認された確保を、期限切れにしない。ほかの処理が書いている行は次の回に見る
+            .with_for_update(skip_locked=True, key_share=True)
         )
         expired = result.scalars().all()
         for reservation in expired:

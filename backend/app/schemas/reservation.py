@@ -94,10 +94,18 @@ class RescheduleBody(BaseModel):
         return v
 
 
+class LineNoticeSendBody(BaseModel):
+    """［LINEで知らせる］の［送る］。画面で見せた文と患者さんを送り返してもらい、今の予約と違えば送らない。"""
+
+    text: str
+    patient_id: int
+
+
 class PatientBrief(BaseModel):
     id: int
     name: str
     patient_number: Optional[str] = None
+    line_linked: bool = False  # LINE とつながっている（［LINEで知らせる］を出すかに使う）
 
     model_config = {"from_attributes": True}
 

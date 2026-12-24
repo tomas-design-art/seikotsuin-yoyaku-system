@@ -1,10 +1,11 @@
 import HelpTip from './HelpTip';
-import { useState, useEffect, useRef } from 'react';
+import { Fragment, useState, useEffect, useRef } from 'react';
 import { Search, Edit2, ChevronLeft, ChevronRight, EyeOff, Eye, Trash2 } from 'lucide-react';
 import type { Patient, CandidateResponse, Menu, Practitioner } from '../types';
 import { getPatients, searchPatientsWithInactive, createPatient, updatePatient, findCandidates, deactivatePatient, reactivatePatient, purgePatient, getMenus, getPractitioners } from '../api/client';
 import { extractErrorMessage } from '../utils/errorUtils';
 import WarekiDateInput from './WarekiDateInput';
+import PatientLineActions, { hasLineActions } from './PatientLineActions';
 
 /** ISO日付 → 和暦表示文字列 (例: "S60.3.15") */
 function formatWareki(iso: string | null): string {
@@ -303,6 +304,9 @@ export default function PatientList() {
       setError(extractErrorMessage(err, '再有効化に失敗しました'));
     }
   };
+
+  const handleLineChanged = (changed: Patient) =>
+    setPatients((prev) => prev.map((p) => (p.id === changed.id ? changed : p)));
 
   const handlePermanentDelete = async (id: number) => {
     const reasonRaw = window.prompt('完全削除の理由を入力してください（必須）');
@@ -636,8 +640,8 @@ export default function PatientList() {
       )}
 
       {/* Table */}
-      <div className="bg-white rounded border overflow-hidden">
-        <table className="w-full text-sm">
+      <div className="bg-white rounded border overflow-x-auto">
+        <table className="w-full min-w-[44rem] text-sm">
           <thead className="bg-gray-50 border-b">
             <tr>
               <th className="px-3 py-2 text-left cursor-pointer select-none hover:bg-gray-100" onClick={() => handleSort('patient_number')}>
@@ -660,7 +664,8 @@ export default function PatientList() {
               <tr><td colSpan={7} className="px-3 py-8 text-center text-gray-400 text-sm">患者データがありません</td></tr>
             )}
             {patients.map((p) => (
-              <tr key={p.id} className={`border-b hover:bg-gray-50 ${!p.is_active ? 'opacity-40' : ''}`}>
+              <Fragment key={p.id}>
+              <tr className={`${hasLineActions(p) ? '' : 'border-b'} hover:bg-gray-50 ${!p.is_active ? 'opacity-40' : ''}`}>
                 <td className="px-3 py-2 text-gray-500 text-xs">{p.patient_number || '-'}</td>
                 <td className="px-3 py-2 font-medium">{p.name || '-'}</td>
                 <td className="px-3 py-2 text-gray-500 text-xs">
@@ -681,6 +686,17 @@ export default function PatientList() {
                   )}
                 </td>
               </tr>
+              {hasLineActions(p) && (
+                <tr className="border-b">
+                  <td colSpan={7} className="px-3 pb-2">
+                    {/* 表が画面より広い端末でも、ボタンは左に見えたままにする */}
+                    <div className="sticky left-3 max-w-[calc(100vw-5rem)]">
+                      <PatientLineActions patient={p} onChanged={handleLineChanged} />
+                    </div>
+                  </td>
+                </tr>
+              )}
+              </Fragment>
             ))}
           </tbody>
         </table>

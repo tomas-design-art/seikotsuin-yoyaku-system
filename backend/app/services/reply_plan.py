@@ -42,14 +42,63 @@ _OUTCOME_CLAIM = re.compile(
 
 # 別の日を案内する言い方。骨格が言っていなければ、日付は動いていない。
 _OTHER_DAY_CLAIM = re.compile(r"別の日|別日程|他の日")
+# 「あとで院の人が連絡・返事をする」という約束。自動予約の人にスタッフが手で返すことはない（正解 A10・I3）ので、書くと
+# 患者さんを待たせたままにする。患者さんへのお願い（「担当者からの電話をお受けください」「改めてご連絡をお願いします」）は約束ではない。
+# 骨格の整え直し（下の検査）と、AI が文を書く返事（line_composer.compose_reply）の両方で使う
+_ASKED_OF_THE_PATIENT = r"(?!を?(?:いただ|頂|くださ|お受け|お願))"
+_THE_CLINIC_WILL = r"を?(?:(?:いた|致)?します|差し上げ|さしあげ|させていただ|させて頂|申し上げ)"
+PROMISES_STAFF_REPLY = re.compile(
+    r"(?:スタッフ|担当者|担当の者|院長)(?:から|より)[^。\n]{0,12}(?:連絡|案内|返信|返事|回答|お答え|お伝え|お知らせ|お電話)" + _ASKED_OF_THE_PATIENT
+    + r"|(?:スタッフ|担当者|担当の者)が(?:内容を)?(?:ご)?(?:確認|対応|連絡|案内|返信|回答|お答え)"
+    r"|(?:当院|医院)(?:から|より)[^。\n]{0,12}(?:連絡|返信|返事|回答|お電話)" + _ASKED_OF_THE_PATIENT
+    + r"|(?:あらためて|改めて|のちほど|後ほど|追って)[^。\n]{0,8}(?:連絡|返信|返事|回答|お答え|お電話)" + _ASKED_OF_THE_PATIENT
+    # 院がこれからする言い方（「ご連絡いたします」「お電話差し上げます」）。「お知らせします」は、いま伝える言い方でもあるので、
+    # あとで・確かめてからと言っているときだけ
+    + r"|(?:連絡|返信|返事|電話)" + _THE_CLINIC_WILL
+    + r"|(?:のちほど|後ほど|追って|確認(?:して|のうえ|の上|次第|でき次第)|調べして|分かり次第|わかり次第)[^。\n]{0,8}お知らせ" + _THE_CLINIC_WILL
+    + r"|折り?返し|(?:少々|しばらく)お待ち"
+)
 
 # 骨格に根拠が無ければ書いてはいけない主張。
 _GROUNDED_CLAIMS = (
     (_OUTCOME_CLAIM, "完了"),
     (_OTHER_DAY_CLAIM, "別日の案内"),
+    (PROMISES_STAFF_REPLY, "あとで人が返すという約束"),
 )
 
 _DIGITS = re.compile(r"\d+")
+
+# 「メニュー：〜」「担当：〜」のように、予約の中身を項目の名前つきで書く形。骨格に無い項目を足していないかを見る。
+# 2026-12-14 本番の複製のテスト：メニューの無い予約の確認に「メニュー：施術時間」という行を足して送った（正解 B1）。
+_LABELED_FIELD = re.compile(r"(メニュー|担当|施術時間|料金|金額)\s*[:：]")
+
+
+def _labeled_fields(text: str) -> set[str]:
+    return set(_LABELED_FIELD.findall(unicodedata.normalize("NFKC", text or "")))
+
+
+# 時刻（15:30・15時30分・15時半）と、施術時間の分（30分）。数字の1つずつではなく、まとまりで見る。
+_CLOCK_TIME = re.compile(r"(\d{1,2})[:：](\d{2})|(\d{1,2})時(?!間)(?:(\d{1,2})分?|(半))?")
+_MINUTES = re.compile(r"(\d{1,3})\s*分(?!後|前)")
+
+
+def _clock_times(text: str) -> set[str]:
+    """文に出てくる時刻を「15:30」の形にそろえた集合（全角・「15時30分」「15時半」も同じに見る）。"""
+    body = unicodedata.normalize("NFKC", text or "")
+    found: set[str] = set()
+    for match in _CLOCK_TIME.finditer(body):
+        if match.group(1) is not None:
+            found.add(f"{int(match.group(1))}:{match.group(2)}")
+        else:
+            minute = 30 if match.group(5) else int(match.group(4) or 0)
+            found.add(f"{int(match.group(3))}:{minute:02d}")
+    return found
+
+
+def _minute_values(text: str) -> set[int]:
+    """文に出てくる施術時間の分（時刻の「30分」は数えない）。"""
+    body = _CLOCK_TIME.sub(" ", unicodedata.normalize("NFKC", text or ""))
+    return {int(value) for value in _MINUTES.findall(body)}
 
 
 def _numbers(text: str) -> set[str]:
@@ -75,6 +124,9 @@ class ReplyPlan:
     keep: list[str] = field(default_factory=list)
     # 前置きの一言（初回の持ち物案内など）。
     note: str | None = None
+    # True なら、整えた文に骨格に無い時刻・施術時間（分）が出たら止める。数字の1つずつでなく「15:30」「30分」の
+    # まとまりで見るので、骨格に 15:00 と 30分 しか無いときの「15:30」も止まる（正解 D16・D17）。
+    strict_times: bool = False
 
     # ── 骨格 ────────────────────────────────────────────
     def render(self) -> str:
@@ -116,12 +168,24 @@ class ReplyPlan:
             if pattern.search(polished) and not pattern.search(skeleton):
                 return f"骨格に無い{label}を伝えている"
 
+        added_fields = _labeled_fields(polished) - _labeled_fields(skeleton)
+        if added_fields:
+            return f"骨格に無い項目を書き足している: {', '.join(sorted(added_fields))}"
+
         # 骨格に無い数字（日付・時刻・分数）を足していないか。言い換え（10/8 → 10月8日）は数字が同じなので通る。
         # 「最初からやり直してください」の1文に、存在しない予約（2024年5月20日・10:00・60分）を
         # 書き足して送った（2026-10-07 夜の実機）。
         extra = _numbers(polished) - _numbers(skeleton)
         if extra:
             return f"骨格に無い数字を書いている: {', '.join(sorted(extra)[:3])}"
+
+        if self.strict_times:
+            extra_times = _clock_times(polished) - _clock_times(skeleton)
+            if extra_times:
+                return f"骨格に無い時刻を書いている: {', '.join(sorted(extra_times)[:3])}"
+            extra_minutes = _minute_values(polished) - _minute_values(skeleton)
+            if extra_minutes:
+                return f"骨格に無い施術時間を書いている: {', '.join(str(m) for m in sorted(extra_minutes)[:3])}分"
 
         asks_yes_no = bool(_YES_NO_REQUEST.search(polished))
         if asks_yes_no and not self.yes_no:
@@ -158,15 +222,26 @@ def _offer_plan(context: dict) -> ReplyPlan | None:
     keep: list[str] = []
 
     # 言われた時刻の結果（「13:30〜は空いております」「15:00〜は空きがございません」）を先に置く
-    for key in ("requested_note", "unavailable_note"):
+    # lead_note は、今日の15分後より前の時刻を受けられないこと／案内した時刻が近くなったことの一言（正解 A11）。
+    # short_request_note は、短い施術時間を言われたときの断り（時間が決まっているメニュー・初回の60分。CD44・CD45）。
+    # apology_note は、今日が取れなかったあとで別の日を言われたときのおわび（正解 D19）
+    # fit_note は、このあとすぐ（D16）の案内の、収まる最長の施術時間と、より短い施術時間でも可能なことの一文
+    # own_booking_note は、言われた時刻が患者さん自身の別の予約と重なることの一文（日時・担当。line.py の _own_booking_notice）
+    for key in (
+        "apology_note", "own_booking_note", "requested_note", "unavailable_note", "lead_note", "fit_note", "short_request_note",
+    ):
         if context.get(key):
             facts.append(str(context[key]))
+    own_booking = bool(context.get("own_booking_note"))
+    keep.extend(str(term) for term in context.get("own_booking_keep") or [])
 
     # 希望の担当を出せていないなら、候補と同じ重みでその事実を先に置く。
     preferred = context.get("preferred_practitioner")
     if isinstance(preferred, dict) and preferred.get("name") and not preferred.get("has_candidate"):
         name = str(preferred["name"]).split()[0]
-        facts.append(f"{name}は、ご希望の条件では空きがございませんでした。")
+        # 言われた時刻を塞いでいるのが患者さん自身の予約のときは、担当の空きが無いとは言わない（事実と違う・正解 D9）
+        condition = "重ならないお時間に" if own_booking else "ご希望の条件では"
+        facts.append(f"{name}は、{condition}空きがございませんでした。")
         keep.append(name)
 
     # 別の日を出すなら、黙って日付を動かさない。
@@ -180,12 +255,19 @@ def _offer_plan(context: dict) -> ReplyPlan | None:
     else:
         facts.append("空いているお時間をご案内します。")
 
+    # 施術時間（分）をはっきり案内する候補（正解 D17：「15:30〜でしたら30分の施術が可能です」）。
+    show_minutes = bool(context.get("show_minutes"))
     options: list[str] = []
     for candidate in candidates:
         label = candidate.get("label")
         start = str(candidate.get("start") or "")
         if not label:
             label = f"{start}〜" if start else ""
+        minutes = candidate.get("duration_minutes")
+        if show_minutes and minutes and label:
+            # 「12/22(火) 15:30〜（担当: 時田）」→「12/22(火) 15:30〜（担当: 時田・30分）」
+            label = f"{label[:-1]}・{minutes}分）" if str(label).endswith("）") else f"{label}（{minutes}分）"
+            keep.append(f"{minutes}分")
         options.append(str(label))
         # 開始時刻だけを残させる。終了時刻は言わない（正解 D3）
         if start:
@@ -201,6 +283,7 @@ def _offer_plan(context: dict) -> ReplyPlan | None:
         ask="ご希望の番号を教えていただけますか？ほかのお時間をご希望でしたら、お時間をお知らせください。",
         ask_about="番号",
         keep=[term for term in keep if term],
+        strict_times=show_minutes,
     )
 
 
@@ -283,6 +366,34 @@ def _usual_confirm_plan(context: dict) -> ReplyPlan | None:
         yes_no=True,
         keep=keep,
     )
+
+
+# 処理が済んだことを伝える文（確定・変更・取消）の、最初の一文と結び
+_DONE_SENTENCES = {
+    "confirmed": ("ご予約を確定しました。", "ご来院をお待ちしております。"),
+    "change_done": ("ご予約を変更しました。", "ご来院をお待ちしております。"),
+}
+
+
+def done_plan(situation: str, context: dict) -> ReplyPlan | None:
+    """完了の文（確定・変更・取消）の骨格。済んだ予約の事実（月日・曜日・時刻・分数・担当）を1行で入れる。
+
+    Claude Code が決めたこと（2026-12-23。根拠は E6・D13・D8）：確認の文と同じ事実を患者さんの手元に残す。
+    以前は確定の文から日付や担当が消えることがあり、取消の文には担当と分数が無かった。done_line は文の1行、done_keep は
+    言い回しを整えたときに消えてはいけない語。どちらも済んだあとの予約の行から作る（line.py の _done_context）。
+    今は AI に整えさせず、この骨格をそのまま送る（line_composer.compose_reply）。
+    """
+    line = str(context.get("done_line") or "")
+    if not line:
+        return None
+    keep = [str(term) for term in context.get("done_keep") or [] if term]
+    if situation == "cancel_done":
+        return ReplyPlan(facts=[f"{line}のご予約をキャンセルしました。"], keep=keep)
+    sentences = _DONE_SENTENCES.get(situation)
+    if sentences is None:
+        return None
+    head, tail = sentences
+    return ReplyPlan(facts=[head, line, tail], keep=keep)
 
 
 def plan_for(situation: str, context: dict) -> ReplyPlan | None:

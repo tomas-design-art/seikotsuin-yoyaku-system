@@ -96,3 +96,27 @@ def kanji_digits_to_ascii(text: str | None) -> str:
     '3でお願いします'
     """
     return (text or "").translate(_KANJI_DIGITS)
+
+
+_KANJI_COUNT = re.compile(
+    r"[一二三四五六七八九十]{1,3}(?=\s*(?:時|じ(?!ゃ)|点|月|日|年|分|週間|[かヶカケヵ箇個]月)|\s*[、,か〜~]\s*[一二三四五六七八九十]{1,2}\s*時)"
+)
+
+
+def kanji_counts_to_ascii(text: str | None) -> str:
+    """「三時」「十二月二十五日」「二、三時」のように、時・月・日・年・分などが付いた漢数字（1〜99）を算用数字にする。
+
+    数え方の言葉が付いたものだけを直すので、「二人で行きます」「一番早い」は変わらない。
+
+    >>> kanji_counts_to_ascii("十二月二十五日の三時半")
+    '12月25日の3時半'
+    """
+
+    def as_number(match: re.Match[str]) -> str:
+        tens, ten, ones = match.group(0).rpartition("十")
+        if not ten:
+            return match.group(0).translate(_KANJI_DIGITS)
+        value = (int(tens.translate(_KANJI_DIGITS)) if tens else 1) * 10
+        return str(value + (int(ones.translate(_KANJI_DIGITS)) if ones else 0))
+
+    return _KANJI_COUNT.sub(as_number, text or "")

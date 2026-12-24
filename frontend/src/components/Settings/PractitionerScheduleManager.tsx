@@ -1,8 +1,8 @@
 import HelpTip, { HelpNotice } from '../HelpTip';
 import { STAFF_SCHEDULE_NOTICE } from '../../help/helpContent';
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { Save, Plus, Trash2, AlertTriangle, ArrowRight, X, Clock, History, ChevronDown, ChevronRight } from 'lucide-react';
-import type { Practitioner, ScheduleOverride, AffectedReservation, WeeklySchedule, UnavailableTime } from '../../types';
+import { Save, Plus, Trash2, AlertTriangle, ArrowRight, X, Clock, History, ChevronDown, ChevronRight, CheckCircle, Send } from 'lucide-react';
+import type { Practitioner, Reservation, ScheduleOverride, AffectedReservation, WeeklySchedule, UnavailableTime } from '../../types';
 import {
     getPractitioners,
     getPractitionerDefaults,
@@ -19,6 +19,8 @@ import {
     getSettings,
 } from '../../api/client';
 import { extractErrorMessage } from '../../utils/errorUtils';
+import { canTellByLine } from '../../utils/lineNotice';
+import LineNoticeDialog from '../LineNoticeDialog';
 
 const HOLIDAY_DAY_OF_WEEK = 7;
 const WEEKDAY_LABELS = ['日', '月', '火', '水', '木', '金', '土', '平日祝'];
@@ -39,6 +41,11 @@ export default function PractitionerScheduleManager() {
     const [affected, setAffected] = useState<AffectedReservation[] | null>(null);
     const [showTransferModal, setShowTransferModal] = useState(false);
     const [transferring, setTransferring] = useState(false);
+    // 断られた振替の文。上の帯は窓の後ろに隠れて読めないので、窓の中（その予約の枠）に、次の振替か開き直しまで出しておく
+    const [transferError, setTransferError] = useState<{ reservationId: number; text: string } | null>(null);
+    // 振り替えた予約のうち、LINE とつながっている患者さんの分（［LINEで知らせる］を出す）
+    const [transferred, setTransferred] = useState<Reservation[]>([]);
+    const [telling, setTelling] = useState<Reservation | null>(null);
 
     // Editable defaults (local)
     const [editDefaults, setEditDefaults] = useState<Array<{
@@ -173,6 +180,8 @@ export default function PractitionerScheduleManager() {
                 const res = await getAffectedReservations(selectedPractitionerId, overrideDate);
                 if ((res.data ?? []).length > 0) {
                     setAffected(res.data ?? []);
+                    setTransferred([]);
+                    setTransferError(null);
                     setShowTransferModal(true);
                     // 先にオーバーライドを登録
                     await createScheduleOverride({
@@ -217,21 +226,27 @@ export default function PractitionerScheduleManager() {
 
     const handleTransfer = async (reservationId: number, newPractitionerId: number) => {
         setTransferring(true);
+        setTransferError(null);
         try {
-            await transferReservation(reservationId, newPractitionerId);
+            const { data: moved } = await transferReservation(reservationId, newPractitionerId);
             setMessage({ text: '振替が完了しました', type: 'success' });
-            // 振替後にaffectedを再取得
+            const toTell = canTellByLine(moved) ? [...transferred, moved] : transferred;
+            setTransferred(toTell);
+            // 振替後にaffectedを再取得。振替は済んでいるので、読み直せなくても「失敗」とは言わず、動かした予約だけ一覧から外す
             if (selectedPractitionerId && overrideDate) {
-                const res = await getAffectedReservations(selectedPractitionerId, overrideDate);
-                if (res.data.length === 0) {
+                const left = await getAffectedReservations(selectedPractitionerId, overrideDate).then(
+                    (res) => res.data,
+                    () => (affected ?? []).filter((a) => a.reservation_id !== reservationId)
+                );
+                if (left.length === 0 && toTell.length === 0) {
                     setShowTransferModal(false);
                     setAffected(null);
                 } else {
-                    setAffected(res.data);
+                    setAffected(left);
                 }
             }
         } catch (err) {
-            setMessage({ text: extractErrorMessage(err, '振替に失敗しました'), type: 'error' });
+            setTransferError({ reservationId, text: extractErrorMessage(err, '振替に失敗しました') });
         }
         setTransferring(false);
         setTimeout(() => setMessage(null), 3000);
@@ -734,7 +749,7 @@ export default function PractitionerScheduleManager() {
             )}
 
             {/* 振替モーダル */}
-            {showTransferModal && affected && affected.length > 0 && (
+            {showTransferModal && affected && (affected.length > 0 || transferred.length > 0) && (
                 <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
                     <div className="bg-white rounded-xl shadow-2xl p-6 max-w-lg w-full mx-4 max-h-[80vh] overflow-y-auto">
                         <div className="flex items-center justify-between mb-4">
@@ -746,9 +761,29 @@ export default function PractitionerScheduleManager() {
                                 <X size={20} className="text-gray-400 hover:text-gray-600" />
                             </button>
                         </div>
-                        <p className="text-sm text-gray-600 mb-4">
-                            臨時休みを登録しました。以下の予約に影響があります。振替先を選択してください。
-                        </p>
+                        {transferred.length > 0 && (
+                            <div className="space-y-2 mb-4">
+                                {transferred.map((r) => (
+                                    <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded bg-green-50">
+                                        <span className="flex items-center gap-1 text-sm text-green-700">
+                                            <CheckCircle size={14} /> {r.patient?.name}さん → {r.practitioner_name}
+                                        </span>
+                                        <button
+                                            onClick={() => setTelling(r)}
+                                            className="flex items-center gap-1 px-3 py-1 bg-green-500 text-white text-xs rounded hover:bg-green-600"
+                                        >
+                                            <Send size={12} />
+                                            LINEで知らせる
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                        {affected.length > 0 && (
+                            <p className="text-sm text-gray-600 mb-4">
+                                臨時休みを登録しました。以下の予約に影響があります。振替先を選択してください。
+                            </p>
+                        )}
 
                         <div className="space-y-4">
                             {affected.map((a) => {
@@ -766,6 +801,11 @@ export default function PractitionerScheduleManager() {
                                             </div>
                                             <span className="text-xs text-gray-400">#{a.reservation_id}</span>
                                         </div>
+                                        {transferError?.reservationId === a.reservation_id && (
+                                            <p role="alert" className="mb-2 p-2 bg-red-50 border border-red-200 rounded text-red-700 text-sm">
+                                                {transferError.text}
+                                            </p>
+                                        )}
 
                                         <div className="space-y-1">
                                             {a.transfer_candidates.length === 0 ? (
@@ -810,6 +850,14 @@ export default function PractitionerScheduleManager() {
                         </div>
                     </div>
                 </div>
+            )}
+
+            {telling && (
+                <LineNoticeDialog
+                    reservation={telling}
+                    onClose={() => setTelling(null)}
+                    onSent={() => { setTelling(null); setTransferred((prev) => prev.filter((r) => r !== telling)); }}
+                />
             )}
         </div>
     );

@@ -21,10 +21,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend:
-    name: backend (pytest)
+  # 実DBのテストが約6,000件あり、1本で流すと1時間を超える。12組に分けて同時に流す（2026-12-24）。
+  # 組は tests/conftest.py がテストの名前から決める。どのテストも、ちょうど1つの組に入る
+  backend-part:
+    name: backend (pytest ${{ matrix.part }}/12)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false # 1つの組が落ちても、ほかの組の結果を最後まで見る
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     services:
       postgres:
         image: postgres:15
@@ -62,9 +68,19 @@ jobs:
         env:
           DATABASE_URL: postgresql+asyncpg://postgres:probe@localhost:5432/postgres?ssl=disable
       # 実DBのテストは、テストごとに作る schema の中で表を作り、終わったら消す
-      - run: python -m pytest -q tests
+      - run: python -m pytest -q tests --part ${{ matrix.part }}/12
         env:
           DATABASE_URL: postgresql+asyncpg://postgres:probe@localhost:5432/probe?ssl=disable
+
+  # 12組がすべて通ったときだけ✅になる。1つでも落ちた・止まった・飛ばされたら❌
+  backend:
+    name: backend (pytest)
+    needs: backend-part
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.backend-part.result }}" = "success"
 
   frontend:
     name: frontend (type check + build)

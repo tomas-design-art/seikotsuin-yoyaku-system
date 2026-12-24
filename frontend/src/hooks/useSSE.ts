@@ -46,6 +46,9 @@ export function useSSE(onEvent: (event: SSEEvent) => void) {
       'hotpepper_sync_reminder_urgent',
       'hotpepper_hold_reminder',
       'hotpepper_synced',
+      // ホットペッパー側で人の手がいる知らせ。出すのはこの2つだけ（正解 N1・2026-12-23）
+      'hotpepper_conflict',
+      'hotpepper_release_slot',
       'unavailable_time_updated',
       'date_override_updated'
     ];

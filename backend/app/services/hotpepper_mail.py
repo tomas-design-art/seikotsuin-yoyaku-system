@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
@@ -23,7 +24,9 @@ from app.services.notification_service import create_notification
 from app.agents.mail_parser import ai_review_hotpepper_required, parse_hotpepper_mail
 from app.services.conflict_detector import check_conflict
 from app.services.imap_adapter import IMAPAdapter, IMAPFetchedMail
+from app.services.reservation_service import TERMINAL_STATUSES
 from app.services.schedule_service import is_practitioner_working
+from app.services.slot_guard import bookable_practitioner_ids, booking_slots_held, lock_booking_slots
 from app.database import async_session
 from app.utils.datetime_jst import JST
 
@@ -394,15 +397,64 @@ def _apply_ai_patch(parsed: dict, ai_result: dict) -> dict:
     return out
 
 
+class _NumberMoved(Exception):
+    """鍵を待つ間に、予約番号が振り替えた先の予約へ移っていた（囲みを抜けて鍵を放すための合図）。"""
+
+
+async def _booking_with_number(db: AsyncSession, reservation_number: str) -> Reservation | None:
+    """この予約番号の付いた予約。
+
+    番号は1件にだけ付くが、手で入れた予約にメールをひも付けたもの（経路は電話などのまま）は、前の作りの担当の振替で
+    2件に残っていることがある。そのときは、生きている予約を先に、新しい方を返す。
+    """
+    found = await db.execute(
+        select(Reservation)
+        .where(Reservation.source_ref == reservation_number)
+        .order_by(Reservation.status.in_(TERMINAL_STATUSES), Reservation.id.desc())
+        .limit(1)
+    )
+    return found.scalar_one_or_none()
+
+
+async def _hold_booking_with_number(
+    db: AsyncSession, reservation_number: str, practitioner_ids: Iterable[int] = ()
+) -> Reservation | None:
+    """この予約番号の付いた予約を、枠の鍵を取って読み直してから返す（鍵は確定まで持つ）。
+
+    スタッフの振替・変更の承認の途中に来たメールは、書き終わりを待ってから、番号が移った先の予約に当てる。
+    """
+    while (reservation := await _booking_with_number(db, reservation_number)) is not None:
+        try:
+            async with booking_slots_held(db, practitioner_ids=practitioner_ids, moving=[reservation]):
+                if reservation.source_ref != reservation_number:
+                    raise _NumberMoved
+            return reservation
+        except _NumberMoved:
+            continue
+    return None
+
+
+async def _is_already_imported(db: AsyncSession, reservation_number: str) -> bool:
+    """この予約番号のメールを、もう取り込んであるか。"""
+    return await _booking_with_number(db, reservation_number) is not None
+
+
 async def _handle_created(db: AsyncSession, parsed: dict) -> dict:
     """新規予約の登録"""
     # ── 重複チェック ──
-    existing = await db.execute(
-        select(Reservation).where(Reservation.source_ref == parsed["reservation_number"])
-    )
-    if existing.scalar_one_or_none():
+    duplicate = {"status": "skipped", "reason": "duplicate", "reservation_number": parsed["reservation_number"]}
+    if await _is_already_imported(db, parsed["reservation_number"]):
         logger.info(f"重複スキップ: source_ref={parsed['reservation_number']} は登録済み")
-        return {"status": "skipped", "reason": "duplicate", "reservation_number": parsed["reservation_number"]}
+        return duplicate
+
+    # 空いている担当を選んで書き終わるまで、選ばれうる担当の全員の枠を押さえる
+    # （ほかの道が書いている途中なら、書き終わりを待ってから空きを見る。取り込みは落とさない）
+    await lock_booking_slots(db, practitioner_ids=await bookable_practitioner_ids(db))
+    if await _is_already_imported(db, parsed["reservation_number"]):
+        # 待つ間に、同じ予約を別の取り込み（定期と「今すぐ」）が登録した。このあとのメールの通信の前に鍵を放す
+        await db.commit()
+        logger.info(f"重複スキップ: source_ref={parsed['reservation_number']} は登録済み")
+        return duplicate
 
     # HotPepperメールには氏名が含まれるため、ミラー環境でも解析済みの氏名をそのまま使う。
     # LINEシャドー用のダミー患者ルールをHotPepper取り込みへ適用してはいけない。
@@ -411,6 +463,7 @@ async def _handle_created(db: AsyncSession, parsed: dict) -> dict:
         parsed["patient_name"],
         reading=parsed.get("patient_reading"),
     )
+    await lock_booking_slots(db, patient_ids=[patient.id])
     hotpepper_color_id = await _resolve_hotpepper_color_id(db)
 
     # 手動登録済みの同一患者・同一時間枠があれば、HP由来情報をリンクして重複作成しない
@@ -510,10 +563,7 @@ async def _handle_cancelled(db: AsyncSession, parsed: dict) -> dict:
     """既存予約のキャンセル処理"""
     ref = parsed["reservation_number"]
 
-    result = await db.execute(
-        select(Reservation).where(Reservation.source_ref == ref)
-    )
-    reservation = result.scalar_one_or_none()
+    reservation = await _hold_booking_with_number(db, ref)
 
     if not reservation:
         logger.warning(f"キャンセル対象の予約が見つかりません: source_ref={ref}")
@@ -550,15 +600,17 @@ async def _handle_changed(db: AsyncSession, parsed: dict) -> dict:
     """既存予約の変更処理"""
     ref = parsed["reservation_number"]
 
-    result = await db.execute(
-        select(Reservation).where(Reservation.source_ref == ref)
-    )
-    reservation = result.scalar_one_or_none()
+    # 担当を選び直して書き終わるまで、選ばれうる担当の全員の枠を押さえる
+    reservation = await _hold_booking_with_number(db, ref, await bookable_practitioner_ids(db))
 
     if not reservation:
         # 変更通知だが元予約が未登録 → 新規として登録
         logger.info(f"変更対象が未登録のため新規作成: source_ref={ref}")
-        return await _handle_created(db, parsed)
+        created = await _handle_created(db, parsed)
+        if created.get("reason") != "duplicate":
+            return created
+        # 待つ間に別の取り込みが元の予約を登録した。変更を捨てずに、その予約を動かす
+        return await _handle_changed(db, parsed)
 
     # 変更内容を更新
     # ── メニュー解決 & 施術時間スナップ ──
@@ -567,22 +619,25 @@ async def _handle_changed(db: AsyncSession, parsed: dict) -> dict:
         parsed["end_time"] = parsed["start_time"] + timedelta(minutes=snapped_duration)
         parsed["duration_minutes"] = snapped_duration
 
-    # ホットペッパー側の変更なので、サロンボードへ押さえ直させない（オレンジは RPA に渡さない）
-    moved_by_hotpepper(reservation)
-    reservation.start_time = parsed["start_time"]
-    reservation.end_time = parsed["end_time"]
-    reservation.color_id = await _resolve_hotpepper_color_id(db)
-    reservation.menu_id = hp_menu_id
-
-    menu_note = f"HPメニュー名: {parsed['menu_name']}" if parsed.get("menu_name") else None
-
+    # 担当は、予約を書き換える前に選ぶ。動かす予約そのものは、埋まっている数に入れない（D9）
     practitioner_id, prac_note = await _assign_practitioner(
         db,
         parsed.get("practitioner_name"),
         parsed["start_time"],
         parsed["end_time"],
+        exclude_reservation_id=reservation.id,
     )
+
+    # ホットペッパー側の変更なので、サロンボードへ押さえ直させない（オレンジは RPA に渡さない）
+    moved_by_hotpepper(reservation)
+    # 時刻と担当は続けて書く（間に問い合わせをはさむと「新しい時刻＋前の担当」が途中で書き出される）
+    reservation.start_time = parsed["start_time"]
+    reservation.end_time = parsed["end_time"]
     reservation.practitioner_id = practitioner_id
+    reservation.color_id = await _resolve_hotpepper_color_id(db)
+    reservation.menu_id = hp_menu_id
+
+    menu_note = f"HPメニュー名: {parsed['menu_name']}" if parsed.get("menu_name") else None
 
     notes = _build_notes(parsed, menu_note, prac_note, prefix="HotPepper変更予約")
     reservation.notes = notes
@@ -643,7 +698,10 @@ async def _notify_hotpepper_conflict_risk(
     practitioner_note: str | None,
 ):
     """予約バッティングの可能性がある場合に通知を作成する。"""
-    conflicts = await check_conflict(db, practitioner_id, start_time, end_time)
+    conflicts = await check_conflict(
+        db, practitioner_id, start_time, end_time,
+        exclude_reservation_id=reservation_id,  # 取り込んだ予約そのものは数えない
+    )
     has_conflict = len(conflicts) > 0
     fallback_warning = bool(practitioner_note and ("空きがない" in practitioner_note or "空き判定" in practitioner_note))
 
@@ -783,6 +841,7 @@ async def _is_practitioner_available(
     practitioner_id: int,
     start_time: datetime,
     end_time: datetime,
+    exclude_reservation_id: int | None = None,
 ) -> bool:
     target_date = start_time.date()
     working, _, _ = await is_practitioner_working(db, practitioner_id, target_date)
@@ -810,7 +869,9 @@ async def _is_practitioner_available(
         if s_min < ut_e and e_min > ut_s:
             return False
 
-    conflicts = await check_conflict(db, practitioner_id, start_time, end_time)
+    conflicts = await check_conflict(
+        db, practitioner_id, start_time, end_time, exclude_reservation_id=exclude_reservation_id
+    )
     return len(conflicts) == 0
 
 
@@ -827,8 +888,10 @@ async def _assign_practitioner(
     name: Optional[str],
     start_time: datetime,
     end_time: datetime,
+    exclude_reservation_id: int | None = None,
 ) -> tuple[int, Optional[str]]:
     """施術者を割当。希望なし時は 施術者→院長 の優先で空きに割当。
+    exclude_reservation_id：動かしている予約そのもの（空きを見るときに数えない）。
     Returns: (practitioner_id, 注記 or None)
     """
     note = None
@@ -839,7 +902,7 @@ async def _assign_practitioner(
         )
         prac = result.scalar_one_or_none()
         if prac:
-            if await _is_practitioner_available(db, prac.id, start_time, end_time):
+            if await _is_practitioner_available(db, prac.id, start_time, end_time, exclude_reservation_id):
                 return prac.id, None
             note = f"指名「{name}」は空きがないため優先順位割当に変更"
         else:
@@ -854,7 +917,7 @@ async def _assign_practitioner(
 
     preferred_order = sorted(practitioners, key=lambda p: (_priority_of_role(p.role), p.display_order, p.id))
     for p in preferred_order:
-        if await _is_practitioner_available(db, p.id, start_time, end_time):
+        if await _is_practitioner_available(db, p.id, start_time, end_time, exclude_reservation_id):
             if not name and p.role == "院長":
                 note = (note + " / " if note else "") + "施術者枠が埋まっているため院長に割当"
             return p.id, note

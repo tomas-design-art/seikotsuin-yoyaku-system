@@ -136,6 +136,15 @@ def _minutes(reservation: Reservation) -> int:
 
 
 # ─── F6：施術時間だけの変更は、開始はそのまま・終わりを変える ───
+# 会話の始まりに「予約」「変更」と言わず分数だけを言われたら、先に［新しく予約する］［予約を変更する］で聞く
+# （正解 Q21・IN03・IN15・A59。オーナーの判断 2026-12-16）。変更と答えたあとの動き（F6・X6'・F8・F7）は変えていない。
+
+
+async def _say_minutes_for_a_change(sessions, uid: str, text: str, minutes: int) -> list[dict]:
+    asked = await send(sessions, uid, text, {"intent": "change", "duration_minutes": minutes})
+    assert _labels(asked) == ENTRY_CHOICES, _text(asked)
+    return await press(sessions, uid, asked, "予約を変更する")
+
 
 
 @pytest.mark.asyncio
@@ -147,8 +156,7 @@ async def test_saying_only_the_new_duration_shortens_the_reservation_keeping_the
         menus = await _setup(sessions)
         own = await _reserve(sessions, patient_id, ids["tokita"], day, "16:30", 60, menus["muscle"], menus["self_pay_color"])
 
-        sent = await send(sessions, uid, "あ、施術時間を30分にしてもらえますか？用事があるので",
-                          {"intent": "change", "duration_minutes": 30})
+        sent = await _say_minutes_for_a_change(sessions, uid, "あ、施術時間を30分にしてもらえますか？用事があるので", 30)
         state = await _state(sessions, uid)
         assert state["mode"] == "autopilot_change_confirm", f"確認へ進んでいない（{state['mode']}）"
         assert "16:30" in _text(sent) and "17:00" in _text(sent)
@@ -192,7 +200,7 @@ async def test_lengthening_without_room_offers_nearby_slots_of_the_new_length():
         own = await _reserve(sessions, patient_id, ids["tokita"], day, "16:30", 30, menus["muscle"], menus["self_pay_color"])
         await _reserve(sessions, None, ids["tokita"], day, "17:00", 60)
 
-        sent = await send(sessions, uid, "60分にしてほしいです", {"intent": "change", "duration_minutes": 60})
+        sent = await _say_minutes_for_a_change(sessions, uid, "60分にしてほしいです", 60)
         state = await _state(sessions, uid)
         unchanged = await _get(sessions, own)
 
@@ -214,7 +222,7 @@ async def test_changing_the_duration_of_insurance_15_switches_to_insurance_exten
         menus = await _setup(sessions)
         own = await _reserve(sessions, patient_id, ids["tokita"], day, "16:30", 15, menus["insurance"], menus["insurance_color"])
 
-        sent = await send(sessions, uid, "30分にしてください", {"intent": "change", "duration_minutes": 30})
+        sent = await _say_minutes_for_a_change(sessions, uid, "30分にしてください", 30)
         assert "保険延長" in _text(sent)
         await press(sessions, uid, sent, "はい")
         moved = await _get(sessions, own)
@@ -235,7 +243,7 @@ async def test_a_change_below_20_minutes_is_made_20_with_only_an_acknowledgement
         menus = await _setup(sessions)
         own = await _reserve(sessions, patient_id, ids["tokita"], day, "16:30", 60, menus["muscle"], menus["self_pay_color"])
 
-        sent = await send(sessions, uid, "10分にしてください", {"intent": "change", "duration_minutes": 10})
+        sent = await _say_minutes_for_a_change(sessions, uid, "10分にしてください", 10)
         assert "かしこまりました" in _text(sent)
         assert "16:50" in _text(sent)
         await press(sessions, uid, sent, "はい")
@@ -253,7 +261,7 @@ async def test_insurance_15_stays_15_and_shortening_it_is_reported_as_unchanged(
         menus = await _setup(sessions)
         own = await _reserve(sessions, patient_id, ids["tokita"], day, "16:30", 15, menus["insurance"], menus["insurance_color"])
 
-        sent = await send(sessions, uid, "10分にしてください", {"intent": "change", "duration_minutes": 10})
+        sent = await _say_minutes_for_a_change(sessions, uid, "10分にしてください", 10)
         state = await _state(sessions, uid)
         unchanged = await _get(sessions, own)
 
@@ -293,7 +301,7 @@ async def test_no_to_the_change_confirmation_keeps_the_change_going_even_if_the_
         menus = await _setup(sessions)
         own = await _reserve(sessions, patient_id, ids["tokita"], day, "16:30", 60, menus["muscle"], menus["self_pay_color"])
 
-        sent = await send(sessions, uid, "30分にしてほしい", {"intent": "change", "duration_minutes": 30})
+        sent = await _say_minutes_for_a_change(sessions, uid, "30分にしてほしい", 30)
         stop = AsyncMock(return_value={"action": "abandon_booking", "confidence": "high"})
         with patch("app.api.line.classify_conversation_control", new=stop):
             sent = await press(sessions, uid, sent, "いいえ")

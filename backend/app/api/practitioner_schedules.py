@@ -34,10 +34,11 @@ from app.services.schedule_service import (
     get_affected_reservations,
     find_transfer_candidates,
 )
-from app.services.conflict_detector import ACTIVE_STATUSES
+from app.services.conflict_detector import ACTIVE_STATUSES, check_conflict
 from app.services.notification_service import create_notification
-from app.services.reservation_service import build_reservation_response
+from app.services.reservation_service import build_reservation_response, hand_over_booking_number
 from app.services.schedule_conflict_alerts import collect_schedule_conflict_alerts
+from app.services.slot_guard import booking_slots_held
 from app.services.audit_log_service import log_action
 from app.api.sse import broadcast_event
 
@@ -411,6 +412,19 @@ async def transfer_reservation(
     if not new_practitioner:
         raise HTTPException(status_code=400, detail="無効な施術者です")
 
+    # 振替先が空いているかを、鍵を取って確かめる。画面の候補の一覧を開いたあとに埋まることがある
+    # （手入力の予約は同じ枠に重ねない決めなので、ほかの画面と同じ 409。Claude Code が決めたこと）
+    async with booking_slots_held(
+        db, practitioner_ids=[data.new_practitioner_id], moving=[old_reservation]
+    ):
+        if old_reservation.status in ("CANCELLED", "REJECTED", "EXPIRED"):
+            raise HTTPException(status_code=400, detail="この予約は既に終了しています")
+        if await check_conflict(
+            db, data.new_practitioner_id, old_reservation.start_time, old_reservation.end_time,
+            exclude_reservation_id=old_reservation.id,
+        ):
+            raise HTTPException(status_code=409, detail="振替先の施術者は、この時間帯にすでに予約があります")
+
     # 旧予約をキャンセル
     old_reservation.status = "CANCELLED"
     old_reservation.notes = (old_reservation.notes or "") + f"\n[振替] → {new_practitioner.name}"
@@ -425,9 +439,9 @@ async def transfer_reservation(
         end_time=old_reservation.end_time,
         status="CONFIRMED",
         channel=old_reservation.channel,
-        source_ref=old_reservation.source_ref,
         notes=f"[振替元: 予約#{old_reservation.id}] " + (old_reservation.notes or ""),
     )
+    await hand_over_booking_number(db, old_reservation, new_reservation)
     db.add(new_reservation)
     await db.flush()
 

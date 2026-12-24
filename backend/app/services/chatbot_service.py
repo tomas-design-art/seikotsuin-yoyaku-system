@@ -19,6 +19,7 @@ from app.schemas.reservation import ReservationCreate
 from app.services.conflict_detector import check_conflict, ACTIVE_STATUSES
 from app.services.notification_service import create_notification
 from app.services.business_hours import get_business_hours_for_date
+from app.services.slot_guard import NoOpenPractitioner, bookable_practitioner_ids, booking_slots_held, lock_booking_slots
 from app.services.slot_scorer import score_candidates, find_best_practitioner
 from app.agents.chatbot_agent import CHATBOT_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT, TOOL_DEFINITIONS, execute_tool
 from app.utils.datetime_jst import now_jst, JST
@@ -230,14 +231,19 @@ async def tool_create_reservation(
         return {"success": False, "error": "指定のメニューが見つかりません"}
 
     # 施術者をスマート選択（ギャップ最小化）
-    chosen_practitioner, _, _, _, _ = await find_best_practitioner(db, d, t, duration_minutes)
-
-    if not chosen_practitioner:
+    # 選ばれうる担当の全員の枠を押さえてから選ぶ（同時に来た別の人と、同じ担当に入れない）
+    try:
+        async with booking_slots_held(db, practitioner_ids=await bookable_practitioner_ids(db)):
+            chosen_practitioner, _, _, _, _ = await find_best_practitioner(db, d, t, duration_minutes)
+            if not chosen_practitioner:
+                raise NoOpenPractitioner
+    except NoOpenPractitioner:
         return {"success": False, "error": "指定の日時に空いている施術者がいません"}
 
     # 患者を検索 or 作成（電話番号正規化 + 名前クロスマッチ）
     from app.services.patient_match import find_or_create_patient
     patient = await find_or_create_patient(db, name=patient_name, phone=phone)
+    await lock_booking_slots(db, patient_ids=[patient.id])
 
     # 予約作成（自動CONFIRMED）
     reservation = Reservation(

@@ -8,7 +8,8 @@
 - スタッフバランス: 当日予約が少ないスタッフを優遇
 """
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Collection
+from dataclasses import dataclass, field, replace
 from datetime import date, time, datetime, timedelta
 
 from sqlalchemy import select, and_
@@ -17,10 +18,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.practitioner import Practitioner
 from app.models.practitioner_unavailable_time import PractitionerUnavailableTime
 from app.models.reservation import Reservation
+from app.services.booking_horizon import is_beyond_horizon
 from app.services.business_hours import get_business_hours_for_date
 from app.services.clinic_context import format_date_jp
+from app.services.same_day_rule import (
+    LINE_MINUTE_STEP,
+    earliest_same_day_start_min,
+    is_blocked_for_change,
+    is_too_soon,
+)
 from app.utils.datetime_jst import now_jst
-from app.services.conflict_detector import ACTIVE_STATUSES, check_conflict
+from app.services.conflict_detector import ACTIVE_STATUSES, check_conflict, find_own_bookings_in_the_way
 from app.services.schedule_service import is_practitioner_working, get_practitioner_working_hours
 from app.utils.datetime_jst import JST
 
@@ -72,8 +80,7 @@ class ScoredSlot:
         自動でリンク化するので、候補一覧が青い文字だらけで読みにくかった
         （2026-09-08 実機で確認）。
 
-        確定・キャンセルの文面は「後から見返す記録」なので `2026/09/09` のまま
-        にしてある。ここは「選ぶための一時情報」なので、役割が違うものを揃えない。
+        完了の文（確定・変更・取消）は、この行ではなく確認の文と同じ並びの1行で書く（line.py の _done_context）。
         """
         # 終了時刻は言わない（正解 D3・オーナー 2026-08-27「13:30〜、16:15〜…などが空いております」）
         self.label = (
@@ -179,6 +186,40 @@ async def _load_day_infos(
 
         infos.append(_DayInfo(p, True, reservations, unavailable, work_start_min, work_end_min))
 
+    return infos
+
+
+async def _load_day_infos_beside_own(
+    db: AsyncSession,
+    target_date: date,
+    practitioners: list[Practitioner],
+    *,
+    exclude_reservation_id: int | None,
+    avoid_patient_id: int | None,
+) -> list[_DayInfo]:
+    """_load_day_infos に、患者さん自身の別の予約の時間を「どの施術者でも取れない時間」として足す。
+
+    以前は施術者の空きだけを見ていたので、別の先生にご自身の予約がある時間を候補に出し、「はい」のあとで断っていた
+    （変更では断らず、同じ時間の予約が2つできた）。二重の予約になる枠は、はじめから候補にしない。
+    予約の変更（exclude_reservation_id あり）では、その予約の患者さんの別の予約を避ける。
+    当日の件数（load）を変えないよう、予約ではなく取れない時間に足す。
+    """
+    infos = await _load_day_infos(db, target_date, practitioners, exclude_reservation_id=exclude_reservation_id)
+    if avoid_patient_id is None and exclude_reservation_id is None:
+        return infos
+    day_start = datetime.combine(target_date, time(0, 0), tzinfo=JST)
+    day_end = day_start + timedelta(days=1)
+    own = [
+        (
+            _to_jst_minutes(r.start_time) if r.start_time > day_start else 0,
+            _to_jst_minutes(r.end_time) if r.end_time < day_end else 24 * 60,
+        )
+        for r in await find_own_bookings_in_the_way(
+            db, day_start, day_end, patient_id=avoid_patient_id, moving_reservation_id=exclude_reservation_id
+        )
+    ]
+    for info in infos:
+        info.unavailable.extend(own)
     return infos
 
 
@@ -401,11 +442,13 @@ async def find_best_practitioner(
     prefer_director: bool = False,
     practitioner_id: int | None = None,
     exclude_reservation_id: int | None = None,
+    avoid_patient_id: int | None = None,
 ) -> tuple[Practitioner | None, datetime, datetime, int, int]:
     """
     指定スロットで最適な施術者を選択。
     ギャップ最小化 + スタッフバランス考慮。
     DB直接問合せによる最終安全チェック付き。
+    avoid_patient_id を渡すと、その患者さん自身の予約と重なる時間は誰の枠も選ばない（LINE の自動予約）。
     Returns: (practitioner, start_dt, end_dt, gap_before_minutes, gap_after_minutes)
     """
     start_dt = datetime.combine(target_date, start_time, tzinfo=JST)
@@ -430,7 +473,13 @@ async def find_best_practitioner(
     if slot_start < bh_start or slot_end > bh_end:
         return None, start_dt, end_dt, 0, 0
 
-    day_infos = await _load_day_infos(db, target_date, practitioners, exclude_reservation_id=exclude_reservation_id)
+    day_infos = await _load_day_infos_beside_own(
+        db,
+        target_date,
+        practitioners,
+        exclude_reservation_id=exclude_reservation_id,
+        avoid_patient_id=avoid_patient_id,
+    )
     max_load = max((di.load for di in day_infos if di.is_working), default=0)
 
     ranked_candidates: list[tuple[float, Practitioner, int, int]] = []
@@ -462,6 +511,53 @@ async def find_best_practitioner(
         return candidate_prac, start_dt, end_dt, gap_before, gap_after
 
     return None, start_dt, end_dt, 0, 0
+
+
+async def find_best_practitioner_for_line(
+    db: AsyncSession,
+    target_date: date,
+    start_time: time,
+    duration_minutes: int,
+    prefer_director: bool = False,
+    practitioner_id: int | None = None,
+    exclude_reservation_id: int | None = None,
+    current_start: datetime | None = None,
+    announced_at: datetime | None = None,
+    avoid_patient_id: int | None = None,
+) -> tuple[Practitioner | None, datetime, datetime, int, int]:
+    """LINE の自動予約が「言われた時刻ちょうど」を確かめる入り口（正解 A11）。
+
+    announced_at は、その開始をすでに案内していた時刻。案内した開始のまま施術時間だけ言い直されたとき（正解 D16・
+    CD18）は、案内した時刻から15分あれば受ける（言い直しの返事の時刻では数え直さない・CD29）。
+
+    今日の、受け取った時刻の15分後より前に始まる時刻（すでに過ぎた時刻を含む）は、空いていても
+    担当なし（None）を返す。呼び出し側は、これまでの「取れない」と同じ流れで候補を出す。
+    LINE 以外（HP予約・Web チャット）は find_best_practitioner をそのまま使い、変えない。
+
+    current_start は、いま動かそうとしている予約の開始（変更のとき）。同じ時刻・後ろへ遅らせる
+    時刻には15分の決まりを当てない（メニューや担当だけの変更を止めないため）。
+    """
+    start_dt = datetime.combine(target_date, start_time, tzinfo=JST)
+    now = now_jst()
+    blocked = (
+        is_blocked_for_change(start_dt, current_start, now)
+        if current_start is not None
+        else is_too_soon(start_dt, announced_at or now)
+    )
+    if announced_at is not None and start_dt <= now:
+        blocked = True
+    if blocked:
+        return None, start_dt, start_dt + timedelta(minutes=duration_minutes), 0, 0
+    return await find_best_practitioner(
+        db,
+        target_date,
+        start_time,
+        duration_minutes,
+        prefer_director=prefer_director,
+        practitioner_id=practitioner_id,
+        exclude_reservation_id=exclude_reservation_id,
+        avoid_patient_id=avoid_patient_id,
+    )
 
 
 def _free_blocks(
@@ -501,8 +597,18 @@ async def build_same_day_candidates(
     max_results: int = 3,
     preferred_first: bool = False,
     exclude_reservation_id: int | None = None,
+    only_preferred: bool = False,
+    avoid_patient_id: int | None = None,
+    avoid_starts_min: Collection[int] = (),
+    avoid_starts_gap: int = 0,
 ) -> list[ScoredSlot]:
     """その日の空きを、時間帯を散らして提示順に返す。
+
+    avoid_patient_id を渡すと、その患者さん自身の予約と重なる枠を出さない。
+
+    avoid_starts_min を渡すと、その開始（すでに見せた候補）から avoid_starts_gap 分より近い開始を出さない（正解 Q39）。
+
+    only_preferred=True なら希望担当の枠だけ（指名・正解 D8・CD48）。足りなくても他の担当で補わない。
 
     preferred_first=True なら希望担当の枠を先頭に並べる（新規予約の候補・空きの質問）。
     既定は時刻順（予約変更の交渉など、早い順に意味がある経路）。
@@ -534,17 +640,26 @@ async def build_same_day_candidates(
     if ws >= we:
         ws, we = bh_start, bh_end
 
-    # 今日の分は、すでに過ぎた時刻を案内しない。
+    # 今日の分は、すでに過ぎた時刻も、受け取った時刻の15分後より前の時刻も案内しない。
     # 23時台に「本日13:30ならご案内できます」と、10時間前の枠を出した（2026-09-04 実機）。
+    # 今日の予約は15分後から（正解 A11・オーナー 2026-12-19）。下限は same_day_rule の1か所だけで決める。
     now = now_jst()
     if target_date == now.date():
-        ws = max(ws, now.hour * 60 + now.minute)
+        ws = max(ws, earliest_same_day_start_min(now))
         if ws + duration_minutes > we:
             return []
+    # 開始は候補の刻みにそろえる。今の予約が 10:01 開始のときの「もっと遅い時間に」で、11:01 のような枠を出さない
+    ws = _ceil_step(ws)
 
     desired_min = min(max(desired_time.hour * 60 + desired_time.minute, ws), we)
 
-    day_infos = await _load_day_infos(db, target_date, practitioners, exclude_reservation_id=exclude_reservation_id)
+    day_infos = await _load_day_infos_beside_own(
+        db,
+        target_date,
+        practitioners,
+        exclude_reservation_id=exclude_reservation_id,
+        avoid_patient_id=avoid_patient_id,
+    )
     working = [info for info in day_infos if info.is_working]
     if not working:
         return []
@@ -554,7 +669,7 @@ async def build_same_day_candidates(
     slot = ws
     while slot + duration_minutes <= we:
         available = [info for info in working if _is_slot_available(info, slot, slot + duration_minutes)]
-        if available:
+        if available and not any(abs(slot - shown) < avoid_starts_gap for shown in avoid_starts_min):
             free_at[slot] = available
         slot += SLOT_INTERVAL
     if not free_at:
@@ -607,7 +722,8 @@ async def build_same_day_candidates(
     # 希望担当の枠で先に埋め、埋まりきらなければ他の担当でも探す。
     if preferred_practitioner_id:
         _collect(only_preferred=True)
-    _collect(only_preferred=False)
+    if not (only_preferred and preferred_practitioner_id):
+        _collect(only_preferred=False)
 
     if preferred_first and preferred_practitioner_id:
         # 希望担当（いつもの担当・名指しの担当）の枠を先頭に、その中は時刻順。
@@ -627,6 +743,228 @@ async def build_same_day_candidates(
     return results[:max_results]
 
 
+@dataclass
+class FitOption:
+    """言われた施術時間が収まらないときに、収まる施術時間で案内できる1枠（正解 D16・D17）。
+
+    開始時刻・施術時間（分）はプログラムが空きから決める。AI は決めない。
+    """
+
+    date: date
+    practitioner_id: int
+    practitioner_name: str
+    start_min: int
+    run_minutes: int  # 開始から次のふさがり（予約・止めている時間・勤務終了・閉院）までの空き
+    minutes: int  # 案内する施術時間（5分刻みに切り捨て・言われた分数まで）
+    shortened: bool  # 言われた分数より短い
+    kind: str = ""  # 今日のうちの案内の種類（正解 D18）：a=同じ担当の短縮 b=別の担当の同じ分数 c=同じ担当の後ろの枠
+
+    def to_candidate(self) -> dict:
+        """候補ボタン・確認に使う形。ScoredSlot.to_dict と同じ項目に、施術時間を足す。"""
+        end_min = self.start_min + self.minutes
+        slot = ScoredSlot(
+            self.date,
+            time(self.start_min // 60, self.start_min % 60),
+            time(end_min // 60, end_min % 60),
+            self.practitioner_id,
+            self.practitioner_name,
+            0.0,
+        )
+        candidate = {**slot.to_dict(), "duration_minutes": self.minutes, "shortened": self.shortened}
+        if self.kind:
+            candidate["kind"] = self.kind
+        return candidate
+
+
+def _ceil_step(value: int, step: int = LINE_MINUTE_STEP) -> int:
+    return -(-value // step) * step
+
+
+def _floor_step(value: int, step: int = LINE_MINUTE_STEP) -> int:
+    return value // step * step
+
+
+async def build_fit_options(
+    db: AsyncSession,
+    target_date: date,
+    origin_min: int,
+    *,
+    base_minutes: int,
+    min_minutes: int,
+    preferred_practitioner_id: int | None = None,
+    only_preferred: bool = False,
+    exact_start: bool = False,
+    max_results: int = 3,
+    exclude_reservation_id: int | None = None,
+    avoid_patient_id: int | None = None,
+) -> list[FitOption]:
+    """起点以降で、施術者ごとに「最初に収まる開始」と、そこに収まる施術時間を返す（正解 D16・D17・CD34・CD36）。
+
+    - 施術者ごとに、起点（今日は受け取りの15分後の最早の開始より前にしない・A11）から数えて、空きが
+      min_minutes 以上ある最初の開始を探す。次の予約・止めている時間（D15・枠オサエ/時間休/休暇）・
+      勤務終了・閉院のどれか早いものまでを空きとして数える（予約と同じ扱い）。
+    - 空きが base_minutes 以上なら言われた施術時間のまま（短縮なし）。足りなければ、5分刻みに切り捨てた
+      収まる最長（min_minutes 以上）。
+    - exact_start=True なら起点ちょうどだけを見る（D16：最早の開始に収まるか）。
+    - only_preferred=True なら希望の担当だけ（指名・A4・D8）。そうでなければ希望の担当を先頭に、ほかの
+      担当も並べる（D2・CD32）。並びは 希望の担当 → 開始時刻。
+    """
+    query = select(Practitioner).where(Practitioner.bookable())
+    if only_preferred and preferred_practitioner_id:
+        query = query.where(Practitioner.id == preferred_practitioner_id)
+    practitioners = list((await db.execute(query.order_by(Practitioner.display_order))).scalars().all())
+    if not practitioners or base_minutes <= 0 or min_minutes <= 0:
+        return []
+    bh = await get_business_hours_for_date(db, target_date)
+    if not bh.is_open:
+        return []
+    bh_start, bh_end = bh.to_minutes()
+
+    lower = max(origin_min, bh_start)
+    now = now_jst()
+    if target_date == now.date():
+        lower = max(lower, earliest_same_day_start_min(now))
+    lower = _ceil_step(lower)
+
+    options: list[FitOption] = []
+    for info in await _load_day_infos_beside_own(
+        db,
+        target_date,
+        practitioners,
+        exclude_reservation_id=exclude_reservation_id,
+        avoid_patient_id=avoid_patient_id,
+    ):
+        if not info.is_working:
+            continue
+        for block_start, block_end in _free_blocks(info, bh_start, bh_end):
+            if exact_start:
+                if not (block_start <= lower < block_end):
+                    continue
+                start = lower
+            else:
+                start = _ceil_step(max(block_start, lower))
+            run = block_end - start
+            if start >= block_end or run < min_minutes:
+                continue
+            if run >= base_minutes:
+                minutes, shortened = base_minutes, False
+            else:
+                minutes, shortened = max(_floor_step(run), min_minutes), True
+            options.append(
+                FitOption(
+                    target_date, info.practitioner.id, info.practitioner.name, start, run, minutes, shortened
+                )
+            )
+            break
+
+    options.sort(key=lambda o: (o.practitioner_id != preferred_practitioner_id, o.start_min, o.practitioner_id))
+    return options[:max_results]
+
+
+async def build_today_options(
+    db: AsyncSession,
+    target_date: date,
+    origin_min: int,
+    *,
+    duration: int,
+    min_minutes: int,
+    preferred_practitioner_id: int | None = None,
+    named: bool = False,
+    allow_shorten: bool = True,
+    max_results: int = 3,
+    exclude_reservation_id: int | None = None,
+    avoid_patient_id: int | None = None,
+) -> list[FitOption]:
+    """今日の予約で、言われた時刻・施術時間が取れないとき、今日のうちに取れる形を集める（正解 D18・CD47・CD48）。
+
+    - a 同じ担当：起点以降で最初に収まる空きの短縮（言われた分数より短い・5分刻みに切り捨て・下限以上）
+    - c 同じ担当：起点以降で、言われた施術時間がそのまま収まる最初の枠（今日の後ろの枠）。a と同じ開始になる
+      ときは、言われた施術時間のままの c だけ（短縮は要らない）
+    - b 別の担当：言われた施術時間がそのまま収まる、いちばん早い枠。担当を指名しているとき（named）は出さない（A4・D8）
+    起点は、今日の最早の開始（受け取りの15分後・A11）より前にしない。短縮を出さないとき（allow_shorten=False：
+    初回・保険診療・時間が決まっているメニュー・収まる分数が下限未満。CD39・CD45）は a を作らない。
+    並びは D2：同じ担当の枠（時刻順）→ 別の担当。担当の希望が無いときは、全員を同じ扱いで時刻順。
+    どれも今日の1日だけ。明日以降は探さない（D18）。
+    exclude_reservation_id は予約の変更（F13）で、動かそうとしている予約そのもの。自分の枠を空きとして数える。
+    """
+    practitioners = list(
+        (
+            await db.execute(
+                select(Practitioner).where(Practitioner.bookable()).order_by(Practitioner.display_order)
+            )
+        ).scalars().all()
+    )
+    if not practitioners or duration <= 0 or min_minutes <= 0:
+        return []
+    bh = await get_business_hours_for_date(db, target_date)
+    if not bh.is_open:
+        return []
+    bh_start, bh_end = bh.to_minutes()
+    floor = bh_start
+    now = now_jst()
+    if target_date == now.date():
+        floor = max(floor, earliest_same_day_start_min(now))
+
+    infos = [
+        info
+        for info in await _load_day_infos_beside_own(
+            db,
+            target_date,
+            practitioners,
+            exclude_reservation_id=exclude_reservation_id,
+            avoid_patient_id=avoid_patient_id,
+        )
+        if info.is_working
+    ]
+
+    def _first_fits(info: _DayInfo, lower: int) -> tuple[FitOption | None, FitOption | None]:
+        """起点以降で最初に収まる空き（短縮のことも）と、言われた施術時間がそのまま収まる最初の枠。"""
+        first_fit: FitOption | None = None
+        first_full: FitOption | None = None
+        for block_start, block_end in _free_blocks(info, bh_start, bh_end):
+            start = _ceil_step(max(block_start, lower))
+            run = block_end - start
+            if start >= block_end or run < min_minutes:
+                continue
+            if run >= duration:
+                option = FitOption(
+                    target_date, info.practitioner.id, info.practitioner.name, start, run, duration, False
+                )
+                first_fit = first_fit or option
+                first_full = option
+                break
+            if first_fit is None:
+                minutes = max(_floor_step(run), min_minutes)
+                first_fit = FitOption(
+                    target_date, info.practitioner.id, info.practitioner.name, start, run, minutes, True
+                )
+        return first_fit, first_full
+
+    def _collect(lower: int) -> list[FitOption]:
+        same: list[FitOption] = []
+        others: list[FitOption] = []
+        for info in infos:
+            is_same = preferred_practitioner_id is None or info.practitioner.id == preferred_practitioner_id
+            first_fit, first_full = _first_fits(info, lower)
+            if is_same:
+                if first_fit is not None and first_fit.shortened and allow_shorten:
+                    same.append(replace(first_fit, kind="a"))
+                if first_full is not None:
+                    same.append(replace(first_full, kind="c"))
+            elif not named and first_full is not None:
+                others.append(replace(first_full, kind="b"))
+        same.sort(key=lambda o: (o.start_min, o.practitioner_id))
+        others.sort(key=lambda o: (o.start_min, o.practitioner_id))
+        return same + others[:1]
+
+    lower = _ceil_step(max(origin_min, floor))
+    options = _collect(lower)
+    if not options and lower > _ceil_step(floor):
+        # 言われた時刻より後ろに何も無い（閉院間際・営業が終わったあとの時刻）。今日のうちの空きを、最早から探す
+        options = _collect(_ceil_step(floor))
+    return options[:max_results]
+
+
 async def build_candidates_over_days(
     db: AsyncSession,
     start_date: date,
@@ -642,14 +980,24 @@ async def build_candidates_over_days(
     search_days: int = 1,
     preferred_first: bool = False,
     exclude_reservation_id: int | None = None,
+    only_preferred: bool = False,
+    avoid_patient_id: int | None = None,
+    avoid_starts_min: Collection[int] = (),
+    avoid_starts_gap: int = 0,
 ) -> list[ScoredSlot]:
-    """希望条件（時間帯・除外日）を守ったまま、当日から順に候補を集める。"""
+    """希望条件（時間帯・除外日）を守ったまま、当日から順に候補を集める。
+
+    先の日へ広げるのは、LINE で受ける最後の日まで（正解 D20・CD64）。start_date そのものは止めない
+    （もう先の日に入っている予約の、同じ日の中の変更の候補に使う）。
+    """
     exclude_dates = exclude_dates or set()
     exclude_weekdays = exclude_weekdays or set()
     results: list[ScoredSlot] = []
 
     for offset in range(max(search_days, 1)):
         target_date = start_date + timedelta(days=offset)
+        if offset and is_beyond_horizon(target_date):
+            break
         if target_date.isoformat() in exclude_dates or target_date.weekday() in exclude_weekdays:
             continue
         day_results = await build_same_day_candidates(
@@ -663,6 +1011,10 @@ async def build_candidates_over_days(
             max_results=max_results - len(results),
             preferred_first=preferred_first,
             exclude_reservation_id=exclude_reservation_id,
+            only_preferred=only_preferred,
+            avoid_patient_id=avoid_patient_id,
+            avoid_starts_min=avoid_starts_min,
+            avoid_starts_gap=avoid_starts_gap,
         )
         results.extend(day_results)
         if len(results) >= max_results:
@@ -683,8 +1035,9 @@ async def build_day_availability_summary(
     window_start_min: int | None = None,
     window_end_min: int | None = None,
     min_short_gap_minutes: int = 20,
+    avoid_patient_id: int | None = None,
 ) -> dict:
-    """その日の空き全体像を返す。
+    """その日の空き全体像を返す。avoid_patient_id は、その患者さん自身の予約の時間を空きに数えない（CD58）。
 
     候補を数件渡すだけだと、LLMは「他にどこが空いているか」を知らないため
     列挙する以外の応対ができない（「夕方も広く空いております」も
@@ -710,7 +1063,15 @@ async def build_day_availability_summary(
     if ws >= we:
         ws, we = bh_start, bh_end
 
-    day_infos = await _load_day_infos(db, target_date, practitioners)
+    # 今日は、案内してよい最早の開始（受け取った時刻の15分後）から先だけを渡す。
+    # 渡さないと「10時から空いています」と、過ぎた・近すぎる時刻をAIが言う余地が残る（正解 A11）。
+    now = now_jst()
+    if target_date == now.date():
+        ws = max(ws, earliest_same_day_start_min(now))
+
+    day_infos = await _load_day_infos_beside_own(
+        db, target_date, practitioners, exclude_reservation_id=None, avoid_patient_id=avoid_patient_id
+    )
     summary: list[dict] = []
     for info in day_infos:
         if not info.is_working:

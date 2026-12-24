@@ -261,3 +261,54 @@ def test_a_polished_reply_with_only_the_skeleton_numbers_is_accepted(polished):
     )
 
     assert plan.rejects(polished) is None
+
+
+# ─── 骨格に無い項目を書き足さない（2026-12-14 本番の複製のテスト） ───
+
+
+def _booking_confirmation_without_menu() -> ReplyPlan:
+    """メニューの無い予約（相談したい・前回がホームページの人）の確認。"""
+    return ReplyPlan(
+        facts=["12/17(木) 11:00〜12:00（担当: 時田）"],
+        ask="こちらでご予約をお取りしてよろしいですか？",
+        ask_about="よろしい",
+        yes_no=True,
+        keep=["12/17(木)", "11:00", "12:00", "時田"],
+    )
+
+
+def test_a_menu_line_the_skeleton_does_not_have_is_rejected():
+    """メニューの無い予約の確認に「メニュー：施術時間」の行を足して送った（正解 B1）。"""
+    polished = (
+        "ご予約の確認をさせていただきます。\n\n12/17(木) 11:00〜12:00（担当: 時田）\nメニュー：施術時間\n\n"
+        "こちらでご予約をお取りしてよろしいですか？\nはい / いいえ"
+    )
+    assert "メニュー" in (_booking_confirmation_without_menu().rejects(polished) or "")
+
+
+def test_the_same_confirmation_without_an_added_line_is_accepted():
+    polished = (
+        "ご予約の確認をさせていただきます。\n\n12/17(木) 11:00〜12:00（担当：時田）\n\n"
+        "こちらでご予約をお取りしてよろしいですか？\nはい / いいえ"
+    )
+    assert _booking_confirmation_without_menu().rejects(polished) is None
+
+
+def test_offer_plan_puts_the_lead_note_before_the_candidates():
+    """今日の15分後より前の時刻を言われたときの断り（lead_note）は、候補の前に事実として置く（正解 A11）。
+    「空きがございません」とは書かない（空いていないのではなく、受けられない時刻）。"""
+    from app.services.reply_plan import plan_for
+
+    plan = plan_for(
+        "offer_alternatives",
+        {
+            "alternatives": [{"label": "12/22(火) 10:30〜（担当: 時田）", "start": "10:30", "end": "11:30"}],
+            "lead_note": "12/22(火) 10:20〜は直前のため承れません。本日は10:30以降のお時間でご案内しております。",
+        },
+    )
+    rendered = plan.render()
+    assert rendered.index("直前のため承れません") < rendered.index("1. ")
+    assert "空きがございません" not in rendered
+    assert plan.rejects(rendered) is None
+    # AI が骨格に無い時刻を足したら弾く
+    assert plan.rejects(rendered.replace("10:30以降", "10:15以降")) is not None

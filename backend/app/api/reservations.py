@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database import get_db
+from app.models.practitioner import Practitioner
 from app.models.reservation import Reservation
 from app.schemas.reservation import (
     ReservationCreate,
@@ -17,6 +18,7 @@ from app.schemas.reservation import (
     ReservationUpdate,
     ChangeRequestBody,
     RescheduleBody,
+    LineNoticeSendBody,
     BulkReservationCreate,
     BulkReservationResult,
     SeriesResponse,
@@ -30,16 +32,19 @@ from app.services.reservation_service import (
     transition_status,
     handle_change_request,
     handle_change_approve,
+    handle_change_reject,
     reschedule_reservation,
     build_reservation_response,
     refresh_conflict_notes_for_overlapping,
 )
 from app.services.conflict_detector import check_conflict, check_patient_conflict, ACTIVE_STATUSES
 from app.services.notification_service import create_notification
+from app.services.slot_guard import booking_slots_held, lock_booking_slots
 from app.models.reservation_series import ReservationSeries
 from app.services.schedule_service import is_practitioner_working
 from app.services.business_hours import get_business_hours_for_date
 from app.services.audit_log_service import log_action
+from app.services.reservation_line_notice import line_notice_draft, send_line_notice
 from app.utils.datetime_jst import now_jst
 from app.api.auth import require_staff
 
@@ -397,6 +402,11 @@ async def bulk_create_reservations(
     if not dates:
         raise HTTPException(status_code=400, detail="生成対象の日付がありません")
 
+    # シリーズ（患者さん・担当に結びつく行）を書く前に、最初の日の枠を押さえる（書いてから待つと行き詰まる）
+    await lock_booking_slots(
+        db, practitioner_ids=[data.practitioner_id], patient_ids=[data.patient_id]
+    )
+
     # シリーズレコード作成
     series = ReservationSeries(
         patient_id=data.patient_id,
@@ -426,6 +436,11 @@ async def bulk_create_reservations(
             hour, minute, tzinfo=_JST,
         )
         end_dt = start_dt + timedelta(minutes=data.duration_minutes)
+
+        # 担当と患者さんの枠を押さえてから調べる（1日分を書き終えたら確定して放す）
+        await lock_booking_slots(
+            db, practitioner_ids=[data.practitioner_id], patient_ids=[data.patient_id]
+        )
 
         # ── 事前競合チェック（ダブルブッキング防止） ──
         # 施術者の時間帯競合
@@ -477,6 +492,7 @@ async def bulk_create_reservations(
             )
             res_obj = result.scalar_one()
             res_obj.series_id = series.id
+            await db.commit()  # 次の日の枠を待つ間、この日の行をつかんだままにしない
             created_count += 1
         except HTTPException as e:
             skipped.append({"date": target_date.isoformat(), "reason": e.detail})
@@ -743,6 +759,11 @@ async def extend_series(
         )
         end_dt = start_dt + timedelta(minutes=series.duration_minutes)
 
+        # 担当と患者さんの枠を押さえてから調べる（1日分を書き終えたら確定して放す）
+        await lock_booking_slots(
+            db, practitioner_ids=[series.practitioner_id], patient_ids=[series.patient_id]
+        )
+
         # ── 事前競合チェック（ダブルブッキング防止） ──
         practitioner_conflicts = await check_conflict(
             db, series.practitioner_id, start_dt, end_dt
@@ -776,6 +797,7 @@ async def extend_series(
             )
             r_obj = r_result.scalar_one()
             r_obj.series_id = series.id
+            await db.commit()  # 次の日の枠を待つ間、この日の行をつかんだままにしない
             created_count += 1
         except HTTPException as e:
             skipped.append({"date": target_date.isoformat(), "reason": e.detail})
@@ -827,6 +849,14 @@ async def modify_series(
         raise HTTPException(status_code=404, detail="シリーズが見つかりません")
 
     now = now_jst()
+
+    if not body.cancel_remaining:
+        # 作り直す先の枠は、今の予約を取り消す前に押さえる（取り消した行をつかんだまま鍵を待つと行き詰まる）
+        await lock_booking_slots(
+            db,
+            practitioner_ids=[series.practitioner_id, body.practitioner_id],
+            patient_ids=[series.patient_id],
+        )
 
     # 未来の予約をキャンセル（終端ステータス以外は全て対象）
     future_result = await db.execute(
@@ -907,6 +937,11 @@ async def modify_series(
         )
         end_dt = start_dt + timedelta(minutes=series.duration_minutes)
 
+        # 担当と患者さんの枠を押さえてから調べる（1日分を書き終えたら確定して放す）
+        await lock_booking_slots(
+            db, practitioner_ids=[series.practitioner_id], patient_ids=[series.patient_id]
+        )
+
         # ── 事前競合チェック（ダブルブッキング防止） ──
         practitioner_conflicts = await check_conflict(
             db, series.practitioner_id, start_dt, end_dt
@@ -940,6 +975,7 @@ async def modify_series(
             )
             r_obj = r_result.scalar_one()
             r_obj.series_id = series.id
+            await db.commit()  # 次の日の枠を待つ間、この日の行をつかんだままにしない
             created_count += 1
         except HTTPException as e:
             skipped.append({"date": target_date.isoformat(), "reason": e.detail})
@@ -1119,6 +1155,14 @@ async def edit_series_from_reservation(
     if not series:
         raise HTTPException(status_code=404, detail="シリーズが見つかりません")
 
+    update_fields = body.model_dump(exclude_unset=True)
+    moves_slots = bool({"start_time", "duration_minutes", "practitioner_id"} & update_fields.keys())
+    if moves_slots:
+        # まとめて動かす予約の担当は1件ずつ違いうる。全員の枠を押さえてから読むので、読んだあとに動かされない
+        await lock_booking_slots(
+            db, practitioner_ids=(await db.execute(select(Practitioner.id))).scalars().all()
+        )
+
     anchor_result = await db.execute(
         select(Reservation).where(Reservation.id == reservation_id)
     )
@@ -1137,11 +1181,11 @@ async def edit_series_from_reservation(
         .order_by(Reservation.start_time)
     )
     future_reservations = future_result.scalars().all()
+    if moves_slots:
+        await lock_booking_slots(db, patient_ids=[r.patient_id for r in future_reservations])
 
     updated_count = 0
     skipped: list[dict] = []
-
-    update_fields = body.model_dump(exclude_unset=True)
 
     for r in future_reservations:
         target_date = r.start_time.astimezone(_JST).date()
@@ -1285,36 +1329,45 @@ async def update_reservation(
     reservation = result.scalar_one_or_none()
     if not reservation:
         raise HTTPException(status_code=404, detail="予約が見つかりません")
-    before_snapshot = _audit_snapshot_from_model(reservation)
 
     update_data = data.model_dump(exclude_unset=True)
 
     # 時間・施術者変更時は競合チェック
-    new_start = update_data.get("start_time", reservation.start_time)
-    new_end = update_data.get("end_time", reservation.end_time)
-    new_prac = update_data.get("practitioner_id", reservation.practitioner_id)
     time_or_prac_changed = (
         "start_time" in update_data
         or "end_time" in update_data
         or "practitioner_id" in update_data
     )
-    if time_or_prac_changed and reservation.status in ACTIVE_STATUSES:
-        conflicts = await check_conflict(
-            db, new_prac, new_start, new_end,
-            exclude_reservation_id=reservation_id,
-        )
-        if conflicts:
-            conflict_names = []
-            for c in conflicts:
-                name = c.patient.name if c.patient else "不明"
-                conflict_names.append(
-                    f"{name}({c.start_time.astimezone(_JST).strftime('%H:%M')}-{c.end_time.astimezone(_JST).strftime('%H:%M')})"
+    if time_or_prac_changed or "patient_id" in update_data:
+        # 今の担当と移す先の担当の枠を押さえ、予約を読み直してから調べる（送られなかった欄は、読み直した値で見る）
+        async with booking_slots_held(
+            db,
+            practitioner_ids=[update_data.get("practitioner_id")],
+            patient_ids=[update_data.get("patient_id")],
+            moving=[reservation],
+        ):
+            new_start = update_data.get("start_time", reservation.start_time)
+            new_end = update_data.get("end_time", reservation.end_time)
+            new_prac = update_data.get("practitioner_id", reservation.practitioner_id)
+            conflicts = []
+            if time_or_prac_changed and reservation.status in ACTIVE_STATUSES:
+                conflicts = await check_conflict(
+                    db, new_prac, new_start, new_end,
+                    exclude_reservation_id=reservation_id,
                 )
-            raise HTTPException(
-                status_code=409,
-                detail=f"予約が競合しています: {', '.join(conflict_names)}",
-            )
+            if conflicts:
+                conflict_names = []
+                for c in conflicts:
+                    name = c.patient.name if c.patient else "不明"
+                    conflict_names.append(
+                        f"{name}({c.start_time.astimezone(_JST).strftime('%H:%M')}-{c.end_time.astimezone(_JST).strftime('%H:%M')})"
+                    )
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"予約が競合しています: {', '.join(conflict_names)}",
+                )
 
+    before_snapshot = _audit_snapshot_from_model(reservation)
     for key, value in update_data.items():
         setattr(reservation, key, value)
 
@@ -1388,12 +1441,12 @@ async def reject_reservation(
     db: AsyncSession = Depends(get_db),
     x_operator: Optional[str] = Header(None, alias="X-Operator"),
 ):
-    reservation = await transition_status(db, reservation_id, "REJECTED")
-    await create_notification(
-        db, "reservation_rejected",
-        f"予約却下: 予約#{reservation_id}",
-        reservation_id,
-    )
+    if await handle_change_reject(db, reservation_id):
+        message = f"変更を却下: 予約#{reservation_id}（元の日時のまま）"
+    else:
+        await transition_status(db, reservation_id, "REJECTED")
+        message = f"予約却下: 予約#{reservation_id}"
+    await create_notification(db, "reservation_rejected", message, reservation_id)
     await db.commit()
     result = await db.execute(
         select(Reservation)
@@ -1566,3 +1619,20 @@ async def reschedule(
         detail={"before": before_snapshot, "after": after_snapshot},
     )
     return response
+
+
+@router.get("/{reservation_id}/line-notice")
+async def get_line_notice(reservation_id: int, db: AsyncSession = Depends(get_db)):
+    """［LINEで知らせる］：送る文の下書きを見せる。まだ送らない（正解 N2・CD69）。"""
+    return await line_notice_draft(db, reservation_id)
+
+
+@router.post("/{reservation_id}/line-notice")
+async def post_line_notice(
+    reservation_id: int,
+    body: LineNoticeSendBody,
+    db: AsyncSession = Depends(get_db),
+    x_operator: Optional[str] = Header(None, alias="X-Operator"),
+):
+    """［送る］：見せた文を患者さんの LINE に送る。使える人は、予約を動かす・取り消す操作と同じ。"""
+    return await send_line_notice(db, reservation_id, body.text, body.patient_id, _operator_label(x_operator))

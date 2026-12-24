@@ -25,6 +25,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.services.confirmation import only_bounds_the_wish
+from app.utils.datetime_jst import now_jst
 from app.utils.normalize import kanji_digits_to_ascii, normalize_input_text
 
 # 会話状態(draft)での保存キー。
@@ -61,11 +63,40 @@ from app.utils.normalize import kanji_digits_to_ascii, normalize_input_text
 #     フィクスチャを offer.to_draft() へ寄せられること
 DRAFT_KEY = "autopilot_offer"
 
-# 本文が「番号だけ」のときしか選択として扱わない。
-_NUMBER_ONLY = re.compile(
-    r"^[\s　]*([1-9])[\s　]*"
-    r"(?:番目|番|でお願いします|でお願い|がいい|でいい|にします|にして|で)?"
-    r"[\s　]*[。.！!]?[\s　]*$"
+# 番号の言い方（正解 A28）。候補・取消の一覧・変更の一覧で、同じ部品を使う
+_UNIT = r"(?:番目|番め|番|ばんめ|ばん|つ目|つめ|個目|件目|件め)"
+_CALLED = r"(?:候補の?|選択肢|(?:番号|キャンセル|取り?消し|変更)は|no\.?|#)\s*"
+_THAT_ONE = r"\s*の\s*(?:方|ほう|時間|枠|候補|ご?予約|やつ|もの)"
+_A_NUMBER = re.compile(
+    rf"(?:上から\s*)?(?:{_CALLED})?(?<!\d)([1-9])(?!\d)\s*{_UNIT}?(?:{_THAT_ONE}|\s*の(?=[でがにを]))?", re.IGNORECASE
+)
+# 番号のすぐあとに来てよいもの。「一番早いので」「一番いいので」（いちばんの意味）は、ここで外れる
+_GOES_ON = re.compile(r"\s*(?:$|で|に|が|を|なら|だ|お願い|おねがい|希望|よろしく|ありがとう|ください|下さい|ね|よ)")
+# 番号の返事に付く、頼む言葉・あいさつ。ここに無い言葉（別の日時・分数・質問・断り）が1つでも残った文は、番号の返事と読まない（正解 D8）
+_BESIDE_THE_NUMBER = re.compile(
+    r"\s|じゃあ|じゃ|それ|それなら|でしたら|では|やっぱり|やはり|はい|うん|ええ|えっ?と|あの|すみません|すいません|ごめんなさい|恐れ入ります|お手数です"
+    r"|どうも|ありがとうございます|ありがとう|了解|承知しました|わかりました|分かりました|どうぞ|よろしく|宜しく"
+    r"|お願い|おねがい|(?:いた|致)します|できますか|できれば|できます|希望|予約|変更|決定|確定|選択|(?:取|と)って|選び(?:ます|たい)|決め(?:ます|ました|たい)"
+    r"|して|します|したい|する|ください|下さい|いい|良い|よい|ok|オッケー|オーケー|おっけ|大丈夫|結構|助かります|嬉しい|うれしい|(?:行|い)(?:け|き)ます|伺います"
+    r"|んです|のです|です|ます|でしょうか|けど|なら|だと|だ|で|に|が|を|も|か|な|ね|よ|笑",
+    re.IGNORECASE,
+)
+# 前の確認を断ってから番号を言う文（「いいえ、2番で」）の、断りの言葉
+_DECLINES_FIRST = re.compile(r"^\W*(?:いいえ|いえ|いや|違います|ちがいます)(?=\W|\d)")
+# 取消・変更の一覧から選ぶ文の中の番号。「2番の予約をキャンセルしたい」のように、番号だと分かる形の数字だけ。
+# 打ち消し（「2番じゃなくて」）・残す番号（「2番は残して」「2番は行きます」）は、選んだ番号ではない（取り違えた取消は戻せない）
+_NOT_THE_ONE = (
+    rf"(?!\s*(?:じゃ|では)\s*な|\s*以外|(?:{_THAT_ONE})?\s*(?:だけ)?\s*(?:は|を|も)?\s*"
+    r"(?:残|そのまま|行き(?:ます|たい)|伺います|(?:キャンセル|取り?消し?)(?:は|を)?(?:し?な[いく]|せず|さない|しません)))"
+)
+_NUMBER_IN_LIST = re.compile(
+    # 下から数えた番号・「一番早い予約」（いちばんの意味）は、一覧の番号ではない
+    rf"(?<!下から)(?<!後ろから)(?<!最後から)(?<![\d十])(?!1\s*番(?=[^\W\dめ目のをでにがはもとだかキ取変消おく下希残以じ行無]))([1-9])\s*{_UNIT}{_NOT_THE_ONE}"
+)
+_BARE_NUMBER_IN_LIST = re.compile(
+    rf"(?:{_CALLED}([1-9])(?=\s*(?:$|[^\w]|{_UNIT}|です|で|を|の|が|に|と))"
+    rf"|(?<![\d/:.])([1-9])\s*(?=を|と|、|,|・|だけ|(?:で|の)?\s*(?:キャンセル|取り?消|変更)|で\s*お願い|{_THAT_ONE})){_NOT_THE_ONE}",
+    re.IGNORECASE,
 )
 
 
@@ -76,6 +107,9 @@ class Offer:
     offer_id: str
     candidates: list[dict] = field(default_factory=list)
     duration_minutes: int | None = None
+    # 患者へ案内を出した時刻（ISO）。「はい」で確定する直前に、今日の枠が案内の時点で
+    # 15分以上先だったかを数えるため（正解 A11・CD31）。古い会話の状態には無い（None）。
+    offered_at: str | None = None
 
     def __len__(self) -> int:
         return len(self.candidates)
@@ -92,6 +126,7 @@ class Offer:
                 "offer_id": self.offer_id,
                 "candidates": self.candidates,
                 "duration_minutes": self.duration_minutes,
+                "offered_at": self.offered_at,
             }
         }
 
@@ -109,6 +144,7 @@ def new_offer(candidates: list[dict], duration_minutes: int | None = None) -> Of
             :MAX_CANDIDATES
         ],
         duration_minutes=duration_minutes,
+        offered_at=now_jst().isoformat(),
     )
 
 
@@ -123,6 +159,7 @@ def from_draft(draft: dict | None) -> Offer | None:
         offer_id=str(stored.get("offer_id") or ""),
         candidates=candidates,
         duration_minutes=stored.get("duration_minutes"),
+        offered_at=stored.get("offered_at"),
     )
 
 
@@ -151,7 +188,15 @@ def quick_reply_items(offer: Offer) -> list[dict]:
 def short_label(candidate: dict) -> str:
     start = str(candidate.get("start") or "")
     name = str(candidate.get("practitioner_name") or "")
-    return f"{start} {name}".strip()
+    # 言われた施術時間と同じか短い分数で探した候補（正解 D16・D17）は、ボタンにも分数を出す。
+    # ボタンは20字までなので、切れても分数が残るよう担当の前に置く。
+    minutes = candidate.get("duration_minutes") if candidate.get("shortened") is not None else None
+    return " ".join(part for part in (start, f"{minutes}分" if minutes else "", name) if part)
+
+
+def _plain_words(text: str) -> str:
+    """字幅をそろえ、数字の絵文字（2️⃣）を数字にする。"""
+    return re.sub("[\ufe0f\u20e3]", "", normalize_input_text(text))
 
 
 def selected_index(text: str) -> int | None:
@@ -167,9 +212,72 @@ def selected_index(text: str) -> int | None:
 
     漢数字も同じ理由で受ける。フリック入力では「2」のつもりが「二」になる。
     「本文が番号だけ」の条件が先にあるので、「二人で行きます」は選択にならない。
+
+    番号のほかに入ってよいのは、頼む言葉とあいさつだけ（「すみません、2番で予約お願いします」）。
     """
-    match = _NUMBER_ONLY.match(kanji_digits_to_ascii(normalize_input_text(text)))
-    return int(match.group(1)) if match else None
+    words = kanji_digits_to_ascii(_plain_words(text))
+    # 「お願いしまーす」「2番で〜」の伸ばしと顔文字は、言葉ではない。記号と絵文字は、数字にはさまれたもの（「2-1」「1.5」）だけ残す
+    words = re.sub(r"(?<=[ぁ-ん])[ー~〜]+|m\(_ ?_\)m", "", words)
+    words = _DECLINES_FIRST.sub("", re.sub(r"(?<!\d)\W+|\W+(?!\d)", " ", words))
+    found = _A_NUMBER.search(words)
+    if found is None:
+        return None
+    before, after = words[: found.start()], words[found.end():]
+    if not _GOES_ON.match(after) or _BESIDE_THE_NUMBER.sub("", before + after):
+        return None
+    return int(found.group(1))
+
+
+def numbers_named(text: str) -> set[int]:
+    """文が指している番号のすべて。番号だけの文はその番号、ほかの言葉が入った文は、番号だと分かる形の数字だけ。"""
+    index = selected_index(text)
+    if index is not None:
+        return {index}
+    words = _plain_words(text)
+    named = {int(number) for number in _NUMBER_IN_LIST.findall(kanji_digits_to_ascii(words))}
+    return named | {int(called or bare) for called, bare in _BARE_NUMBER_IN_LIST.findall(words)}
+
+
+def listed_index(text: str, count: int) -> int | None:
+    """番号を付けて出した count 件の一覧から、文が指した番号。決まらなければ None。
+
+    番号だけの文は selected_index と同じ読み方。取消・変更の言葉などが一緒に入った文は、番号だと分かる形の数字が
+    1つに決まるときだけ採る（取り違えた取消は戻せない）。
+    """
+    named = numbers_named(text)
+    index = named.pop() if len(named) == 1 else None
+    return index if index is not None and index <= count else None
+
+
+# 断る理由・都合の悪さを言う文の中の時刻（「18時から予定があるので」）は、その候補を選んだのではない（正解 D19・CD63）
+_REASON_NOT_A_PICK = re.compile(
+    r"予定|無理|むり|難し|むずかし|だめ|ダメ|駄目|都合(?:が|は)?(?:悪|わる|つかな)|行けな|いけな|行けませ|来られな|厳しい"
+    r"|あるので|ありまして|入っていて|入っており|仕事"
+)
+
+
+def gives_a_reason(text: str) -> bool:
+    """断る理由・都合の悪さを言う文か（その中の時刻は、頼んだ時刻ではない・正解 D19・CD63）。"""
+    return bool(_REASON_NOT_A_PICK.search(normalize_input_text(text)))
+
+
+def _minute_words(minute: int) -> str:
+    """「N時」のあとの、分の言い方。0分の候補だけが「N時」で当たる。"""
+    if minute == 0:
+        return r"時(?:0{1,2}分?)?(?!半|間)"
+    if minute == 30:
+        return r"時(?:30分?|半)"
+    return rf"時0?{minute}分?"
+
+
+def _names_clock(text: str, hour: int, minute: str, *, before: str = "") -> bool:
+    """この時刻を、始まりの希望として言っているか。before は、時刻の前にあってはいけない言葉。"""
+    pattern = rf"{before}(?<!\d)0?{hour}(?:[:：]{minute}|{_minute_words(int(minute))})(?!\d)"
+    return any(not only_bounds_the_wish(text[m.end():]) for m in re.finditer(pattern, text))
+
+
+# 「朝8時」「午前8時」は、夜の20時のことではない
+_NOT_IN_THE_MORNING = r"(?<!午前)(?<!朝)(?<!朝の)(?<!午前の)"
 
 
 def selected_index_by_time(text: str, offer: "Offer") -> int | None:
@@ -177,17 +285,28 @@ def selected_index_by_time(text: str, offer: "Offer") -> int | None:
 
     「19:30からお願いします」のような答え方を受けるため。
     ただし **保存した候補にだけ** 照合し、1つに絞れたときしか採らない。
+    断る理由として時刻を言った文（「18時から予定があるので」）は、選んだ答えと読まない。
+    「13時で」が当たるのは 13:00 の候補だけ。13:30 の候補は「13:30」「13時30分」「13時半」で当てる
+    （旅 S25：13:00 が空いているのに「13時で」で 13:30 の確認が出た）。当たらなければ、呼び出し側が
+    言われた時刻そのものを調べ直す（正解 D4・D10）。
+    「13時 30分」（間に空白）は13時30分と読む。「14時まで」「14時以降」「14時じゃなくて」の14時は、選んだ時刻ではない。
+    「5時で」「夕方5時で」は 17:00 の候補（言ったとおりの時刻の候補が無いときだけ・13時〜20時台）。
     """
-    normalized = normalize_input_text(text)
-    hits: list[int] = []
-    for index, candidate in enumerate(offer.candidates, 1):
-        start = str(candidate.get("start") or "")
-        if ":" not in start:
-            continue
-        hour, minute = start.split(":", 1)
-        pattern = rf"(?<!\d)0?{int(hour)}(?:[:：]{minute}|時{int(minute)}分?|時)(?!\d)"
-        if re.search(pattern, normalized):
-            hits.append(index)
+    normalized = re.sub(r"\s+時|時\s+(?=\d{1,2}分|半)", "時", normalize_input_text(text))
+    if _REASON_NOT_A_PICK.search(normalized):
+        return None
+    starts = [
+        (index, *str(candidate["start"]).split(":", 1))
+        for index, candidate in enumerate(offer.candidates, 1)
+        if ":" in str(candidate.get("start") or "")
+    ]
+    hits = [index for index, hour, minute in starts if _names_clock(normalized, int(hour), minute)]
+    if not hits:
+        hits = [
+            index
+            for index, hour, minute in starts
+            if 13 <= int(hour) <= 20 and _names_clock(normalized, int(hour) - 12, minute, before=_NOT_IN_THE_MORNING)
+        ]
     return hits[0] if len(hits) == 1 else None
 
 

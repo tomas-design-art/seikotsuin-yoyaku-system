@@ -56,7 +56,7 @@ def test_alembic_revision_chain_has_expected_single_head():
         if down_revision:
             down_revisions.add(down_revision)
 
-    assert revisions - down_revisions == {"032_line_consult_color"}
+    assert revisions - down_revisions == {"033_patient_line_autopilot_stop"}
 
 
 def test_patient_line_id_has_non_unique_lookup_index():

@@ -10,7 +10,25 @@ LLMの動きそのものを見たいテストは、テスト内で鍵を差し�
 """
 from __future__ import annotations
 
+import zlib
+
 import pytest
+
+
+def pytest_addoption(parser):
+    parser.addoption("--part", metavar="K/N", help="全部のテストを N 組に分けた K 組目だけを流す（GitHub の自動チェックが使う）")
+
+
+def pytest_collection_modifyitems(config, items):
+    """テストの名前から組を決める。どのテストも、1〜N のちょうど1つの組に入る（落ちこぼれも重なりも無い）。"""
+    if not config.getoption("--part"):
+        return
+    part, parts = map(int, config.getoption("--part").split("/"))
+    if not 1 <= part <= parts:
+        raise pytest.UsageError("--part は 1/8 のように、1 から組の数までで書く")
+    mine = [item for item in items if zlib.crc32(item.nodeid.encode("utf-8")) % parts == part - 1]
+    config.hook.pytest_deselected(items=list(set(items) - set(mine)))
+    items[:] = mine
 
 
 @pytest.fixture(autouse=True)

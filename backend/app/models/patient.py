@@ -23,6 +23,8 @@ class Patient(Base):
     email = Column(String(200), nullable=True)
     line_id = Column(String(100), nullable=True, index=True)
     line_autopilot_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    # スタッフが自動の返事を止めた日時（空＝止めていない・正解 A12）。enabled は「登録が済んで有効」の印なので分けて持つ
+    line_autopilot_stopped_at = Column(DateTime(timezone=True), nullable=True)
     notes = Column(Text, nullable=True)
     default_menu_id = Column(Integer, ForeignKey("menus.id", ondelete="SET NULL"), nullable=True)
     default_duration = Column(Integer, nullable=True)  # minutes
@@ -31,3 +33,11 @@ class Patient(Base):
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    @property
+    def line_linked(self) -> bool:
+        return bool(self.line_id)
+
+    @property
+    def line_autopilot_stopped(self) -> bool:
+        return self.line_autopilot_stopped_at is not None
