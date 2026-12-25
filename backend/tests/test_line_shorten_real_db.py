@@ -120,7 +120,7 @@ async def _tomorrow_asked_and_refused(sessions, uid) -> list[dict]:
 @pytest.mark.asyncio
 async def test_thirty_minutes_after_a_refusal_is_offered_from_the_requested_time_with_start_and_minutes():
     """明日15:00の60分が取れない → 取れる短い枠を先に案内する（D21）。起点は言われた15:00（朝ではない）。
-    案内が1つなら案内の文が確認を兼ねる：「15:30〜でしたら時田先生で30分の施術が可能です」「ご予約されますか？」（CD35）。
+    案内が1つなら案内の文が確認を兼ねる：「もう15:30から30分しか空いておりません」「ご予約されますか？」（CD35・D23）。
     続けて「30分でもだめですか？」と言われたら、その枠の確認を出す。"""
     async with clinic() as (sessions, ids):
         uid, patient_id, _menus = await _start(sessions, ids)
@@ -136,7 +136,7 @@ async def test_thirty_minutes_after_a_refusal_is_offered_from_the_requested_time
         before = _booked(await _reservations(sessions, patient_id), TOMORROW)
 
     offered, text = _text(refused), _text(sent)
-    assert "60分の空きがございません" in offered, offered
+    assert "もう15:30から30分しか空いておりません。申し訳ございません。" in offered, offered
     assert "15:30〜" in offered and "30分" in offered and "ご予約されますか" in offered, offered
     assert state["mode"] == "autopilot_booking_confirm", text
     assert "15:30〜16:00" in text and "お取りしてよろしいですか" in text, text

@@ -512,9 +512,14 @@ async def test_thirty_minutes_after_the_requested_practitioner_was_refused_start
         state = await _state(sessions, uid)
         untouched = await _reservation(sessions, own)
 
-    # 何時が・誰が・何分で空いていないかを伝える（D14）。40分は空いているので、分数を書かずに言い切らない（CD39）
-    _assert_says_what_is_not_free(refused, day=day, start="16:00", practitioner="上田")
-    assert "60分" in _text(refused), _text(refused)
+    if moment == "yes":
+        # 何時が・誰が・何分で空いていないかを伝える（D14）。40分は空いているので、分数を書かずに言い切らない（CD39）
+        _assert_says_what_is_not_free(refused, day=day, start="16:00", practitioner="上田")
+        assert "60分" in _text(refused), _text(refused)
+    else:
+        # 短い枠しか空いていないという事情を伝える（D23）
+        assert f"{day.month}/{day.day}(" in _text(refused), _text(refused)
+        assert "上田先生は、もう16:00から40分しか空いておりません" in _text(refused), _text(refused)
     assert _candidates(after_refusal) == []
 
     draft = state["draft"]

@@ -259,6 +259,8 @@ def _offer_plan(context: dict) -> ReplyPlan | None:
     if context.get("fit_scope"):
         # 「午後は」「14:00以降は」。落とすと、その日のどの時間にも空きが無いと読める
         keep.append(str(context["fit_scope"]))
+    # 短い枠しか空いていない事情とおわび（正解 D23）。落とすと、短い施術時間を押しつけているように読める
+    keep.extend(str(term) for term in context.get("fit_keep") or [])
 
     # 希望の担当を出せていないなら、候補と同じ重みでその事実を先に置く。
     preferred = context.get("preferred_practitioner")
@@ -301,11 +303,16 @@ def _offer_plan(context: dict) -> ReplyPlan | None:
     # 候補が3つだけだと「ここしか空いていない」と受け取られるので、ほかの時間も
     # 選べることを伝える（正解 D5・オーナー 2026-10-07）。空いているとは言わない（事実が無いので）。
     keep.append("ほかのお時間")
+    other = "ほかのお時間をご希望でしたら、お時間をお知らせください。"
+    if context.get("other_day"):
+        # 短い枠しか無い日の案内。その日を選ぶしかないように読ませない（正解 D23）。今日の話では付けない（D18）
+        keep.append("ほかの日")
+        other = "ほかのお時間・ほかの日をご希望でしたら、お知らせください。"
     return ReplyPlan(
         facts=facts,
         options=options,
         note=context.get("first_visit_note"),
-        ask="ご希望の番号を教えていただけますか？ほかのお時間をご希望でしたら、お時間をお知らせください。",
+        ask=f"ご希望の番号を教えていただけますか？{other}",
         ask_about="番号",
         keep=[term for term in keep if term],
         strict_times=show_minutes,

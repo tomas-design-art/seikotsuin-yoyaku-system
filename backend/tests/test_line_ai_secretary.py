@@ -5006,6 +5006,7 @@ async def test_a_closed_day_is_answered_before_asking_for_a_time():
     時刻が揃った回だけ休診日と答える状態だった。
     """
     from app.api.line import _handle_text_message
+    from app.utils.datetime_jst import JST
 
     patient = SimpleNamespace(id=7, name="時田信", line_autopilot_enabled=True)
     state = {"mode": "waiting_datetime", "draft": {"menu_id": 5, "menu_name": "マッスルセラピー"},
@@ -5025,6 +5026,8 @@ async def test_a_closed_day_is_answered_before_asking_for_a_time():
 
     with ExitStack() as stack:
         stack.enter_context(patch("app.api.line.settings.line_autopilot_enabled", True))
+        # 「このあと」は、いまの時刻の15分後から決まる。23:41 からは翌日にかかり、日時を聞き返すので、実機の日の昼に固定する
+        stack.enter_context(patch("app.api.line.now_jst", return_value=datetime(2026, 9, 8, 14, 0, tzinfo=JST)))
         for name, value in {
             "get_user_state": state,
             "get_user_mode": "waiting_datetime",
