@@ -505,6 +505,7 @@ def _capture_facts(monkeypatch) -> list[tuple[str, dict]]:
     ],
 )
 async def test_a_question_is_answered_with_the_facts_and_the_entry_continues(monkeypatch, mode, question, category):
+    tomorrow = _day(1)  # 聞く前に呼ぶ。明日が祝日でも、ふだんの日として答えさせる
     async with clinic() as (sessions, ids):
         await _setup(sessions)
         await _enter(sessions, mode)
@@ -515,7 +516,7 @@ async def test_a_question_is_answered_with_the_facts_and_the_entry_continues(mon
     ((situation, facts),) = seen
     assert situation == "answer_question" and facts["category"] == category, seen
     if category == "availability":
-        assert facts["date"] == _day(1).isoformat() and facts["available_candidates"], facts
+        assert facts["date"] == tomorrow.isoformat() and facts["available_candidates"], facts
     assert "[answer_question]" in _text(sent) and _asks(sent, mode), _text(sent)
     assert state["mode"] == mode and _wish(state) is None, "空きを聞いただけの日時を、希望として覚えた"
     assert {k: v for k, v in state["draft"].items() if k.startswith("setup_")} == _DRAFTS[mode]
