@@ -307,7 +307,7 @@ async def test_the_fitted_length_is_not_carried_to_another_day():
             sessions, uid, f"{_md(day)}の16時に上田先生に変更してください", _parse(day, "16:00", practitioner="上田")
         )
         fitted, _ = await say(sessions, uid, "20分でもだめですか？", _parse(duration_minutes=20))
-        assert "20分" in _text(fitted), _text(fitted)
+        assert "20分" in _text(fitted) or "16:00〜16:20" in _text(fitted), _text(fitted)
         sent, _ = await say(
             sessions, uid, f"やっぱり{_md(_other_day())}の16時でお願いします", _parse(_other_day(), "16:00")
         )

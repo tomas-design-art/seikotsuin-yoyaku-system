@@ -11,6 +11,13 @@ import unicodedata
 from typing import NamedTuple
 
 
+# 医院の電話番号（ホームページの「アクセス」に載せている番号）。電話を案内する文には、いつもこの番号を添える（正解 B10）
+CLINIC_PHONE = "03-6426-6974"
+CALL_THE_CLINIC = f"お手数ですが、医院に直接お電話ください（{CLINIC_PHONE}）。"
+# 電話の案内を AI が言い換えるときに、残っていなければならない言葉
+CALL_THE_CLINIC_KEEP = ["医院に直接お電話ください", CLINIC_PHONE]
+
+
 class ClinicAnswer(NamedTuple):
     asks: str  # AI に見せる、質問の説明
     answer: str
@@ -47,7 +54,10 @@ CLINIC_ANSWERS: dict[str, ClinicAnswer] = {
     ),
     "walk_in": ClinicAnswer(
         "予約なしで行ってもよいか・予約が必要か（予約を頼んでいる文は含めない）",
-        "予約優先です。\n予約なしでもお越しいただけますが、ご予約いただくとスムーズにご案内できます。",
+        "ご予約なしでもお越しいただけます。\n"
+        "ご予約の方をお時間どおりにご案内しておりますので、ご予約の合間や、そのあとのご案内になることがございます。"
+        "あらかじめご予約いただくと、スムーズにご案内できます。\n"
+        f"当日お急ぎのときは、お電話（{CLINIC_PHONE}）か窓口で、お気軽にご相談ください。",
     ),
     "first_visit_time": ClinicAnswer(
         "初めて行くとき、全部で何分くらいかかるか",
@@ -115,11 +125,18 @@ CLINIC_ANSWERS: dict[str, ClinicAnswer] = {
         "最終受付は何時か（「受付」と言っているときだけ。「何時まで」だけなら含めない）",
         "最終受付は、平日は20:00、土日祝は18:00です。",
     ),
+    "phone_number": ClinicAnswer(
+        "医院の電話番号は何番か・電話をかけたいので番号を知りたい（患者さん自身の番号の話は含めない）",
+        f"お電話番号は {CLINIC_PHONE} です。",
+    ),
     "phone": ClinicAnswer(
         "症状が診てもらえるものか・何の施術がよいかの判断、施術のあとの不調の相談、院への営業・売り込み・取材・求人の連絡（質問の形でなくても含める）",
-        "恐れ入りますが、お電話で承っております。お手数ですが、医院に直接お電話ください。",
+        f"恐れ入りますが、お電話で承っております。{CALL_THE_CLINIC}",
     ),
 }
+
+# 女性・男性の施術者の希望（「女性スタッフの指名はできますか」）。「女性でも指名できますか」は含めない
+_WOMAN_OR_MAN_WISHED = re.compile(r"(?:女性|男性|女|男)(?:の|を|に)?(?:スタッフ|先生|施術|担当|方|人|指名)")
 
 # QR コード決済を名指しした言葉。使えるかは院長の答え待ちなので、「電子マネーをご利用いただけます」と答えない
 _QR_PAYMENT = re.compile(
@@ -127,6 +144,14 @@ _QR_PAYMENT = re.compile(
     r"|(?:au|line|ali|wechat|we\s*chat)\s*pay|アリペイ|ウィーチャット|支付宝|微信",
     re.IGNORECASE,
 )
+
+# 医院の電話番号を尋ねる言葉（「電話番号は？」「電話番号教えて」「電話したいんですが何番ですか」）
+_PHONE_NUMBER_ASKED = re.compile(
+    r"[^。、,!?\n]*(?:電話番号(?:は|を|って|が|の方|[をは]?\s*(?:何番|なんばん|いくつ))?\s*"
+    r"(?:[?]|$|教え|おしえ|知り|知ら|わか|分か|判|何番|なんばん|いくつ|ありま|どこ)|電話[^。!?\n]*(?:何番|なんばん))[^。!?\n]*[?]?"
+)
+# 患者さん自身の番号の話（「登録してある電話番号は何番ですか」）
+_OWN_PHONE_NUMBER = re.compile(r"登録|私の|わたしの|自分の|僕の|俺の|妻の|夫の|変わ|変更|変え")
 
 # 質問を除いたあとに残っても、用件ではない言葉
 _NOT_A_MATTER = re.compile(
@@ -166,6 +191,17 @@ def asks_beyond_the_booking(text: str | None) -> bool:
     return bool(re.search(r"[^\W\d_ぁ-ん]", rest)) or len(rest) >= 3
 
 
+def _phone_number_question(text: str | None) -> str | None:
+    """医院の電話番号を尋ねている部分。無ければ None。"""
+    said = _nfkc(text)
+    asked = None if _OWN_PHONE_NUMBER.search(said) else _PHONE_NUMBER_ASKED.search(said)
+    return asked.group().strip() if asked else None
+
+
+def asks_the_phone_number(text: str | None) -> bool:
+    return _phone_number_question(text) is not None
+
+
 def topics_for_prompt() -> str:
     return "\n".join(f"  - {topic}: {item.asks}" for topic, item in CLINIC_ANSWERS.items())
 
@@ -186,14 +222,23 @@ def topics_asked(text: str | None, parsed: dict | None) -> list[dict]:
     「何時までやっていますか」は営業時間の質問で、予約ボードの事実から答える。AI は最終受付と読むことがあるので、
     最終受付は、文に「受付」とあるときだけにする。
     PayPay などの QR コード決済は、一覧から外してあっても AI が支払い方法と読むことがあるので、医院への電話の案内にする。
+    女性・男性の施術者がいるかは答えの一覧に無い。「ご指名は可能です」と答えず、医院への電話の案内にする。
+    医院の電話番号を尋ねる文は、AI が電話で承る用件と読んでも、どの質問とも読まなくても、番号を答える（正解 B10）。
     """
     said = _nfkc(text)
+    number_asked = _phone_number_question(text)
     kept: dict[str, dict] = {}
+    if number_asked:
+        kept["phone_number"] = {"topic": "phone_number", "quote": number_asked}
     for item in (parsed or {}).get("faq") or []:
         topic = item["topic"]
+        if topic == "phone" and number_asked:
+            continue
         if topic == "last_reception" and "受付" not in said:
             continue
         if topic == "payment" and _QR_PAYMENT.search(said):
+            topic = "phone"
+        if topic == "nomination" and _WOMAN_OR_MAN_WISHED.search(said):
             topic = "phone"
         kept.setdefault(topic, {**item, "topic": topic})
     return list(kept.values())

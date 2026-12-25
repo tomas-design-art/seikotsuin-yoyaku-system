@@ -256,9 +256,15 @@ _REASON_NOT_A_PICK = re.compile(
 )
 
 
+# 「30分でもだめですか」「15時でも無理ですか？」：その分数・時刻を頼む言い方で、断る理由ではない（正解 F13）
+_EVEN_THAT_IMPOSSIBLE = re.compile(
+    r"でも(?:無理|むり|だめ|ダメ|駄目|難しい?|むずかしい?|厳しい?)(?:(?:です|でしょう)?か|[?？])"
+)
+
+
 def gives_a_reason(text: str) -> bool:
     """断る理由・都合の悪さを言う文か（その中の時刻は、頼んだ時刻ではない・正解 D19・CD63）。"""
-    return bool(_REASON_NOT_A_PICK.search(normalize_input_text(text)))
+    return bool(_REASON_NOT_A_PICK.search(_EVEN_THAT_IMPOSSIBLE.sub("", normalize_input_text(text))))
 
 
 def _minute_words(minute: int) -> str:

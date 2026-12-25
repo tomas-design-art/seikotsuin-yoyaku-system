@@ -491,7 +491,8 @@ async def test_thirty_minutes_after_the_requested_practitioner_was_refused_start
     """上田の 1/4 16:00・60分が取れない →「30分でもだめですか？」：取れなかった変更先から、上田の30分へまとめて変える確認（F13）。
 
     直す前は取れなかった変更先を忘れ、今の予約（時田・別の日）を30分に縮める確認を出していた。
-    「はい」の時点（yes）と、最初に言われた時点（first）は同じ道を通る。
+    「はい」の時点（yes）は、取れなかった変更先から30分で探す。最初に言われた時点（first）は、いちばん長く取れる40分を
+    案内している（D21）ので、30分に直して確認し直す。
     """
     async with clinic() as (sessions, ids):
         day = _far_day()
@@ -521,7 +522,7 @@ async def test_thirty_minutes_after_the_requested_practitioner_was_refused_start
     assert draft["autopilot_change_start_time_iso"] == _at(day, "16:00").isoformat(), draft
     assert draft["autopilot_change_end_time_iso"] == _at(day, "16:30").isoformat(), draft
     assert draft["autopilot_change_practitioner_id"] == ids["ueda"]
-    assert "16:00" in _text(sent) and "30分" in _text(sent), _text(sent)
+    assert "16:00" in _text(sent) and ("30分" in _text(sent) or "16:30" in _text(sent)), _text(sent)
     assert (untouched.practitioner_id, untouched.start_time.astimezone(JST)) == (ids["tokita"], _at(_day(), "13:00"))
 
 

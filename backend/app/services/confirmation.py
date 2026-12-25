@@ -181,6 +181,29 @@ def director_nomination_at(text: str | None) -> int | None:
     return max(positions) if positions else None
 
 
+# 「時田先生の空いてる時間ある？」「時田先生、一日空いてないの？」「院長は何時なら取れますか」：その人の空きを尋ねている。
+# 「上田先生しか空いてないの？」「時田先生以外で空いてる？」「時田先生が空いてなければ」は、その人を頼んでいない
+_OPENINGS_TAIL = (
+    r"\s*(?!(?:先生|さん|様)?\s*(?:しか|だけ|以外|じゃ|では|でな|でも|が))[^。！!\n]{0,16}?"
+    r"(?:空[いき]|あいて|取れ(?:る|ます|ない|ません)|埋ま)(?!てな(?:けれ|かった|きゃ)|ていな(?:けれ|かった|きゃ)|なければ|なかったら)"
+)
+
+
+def asked_openings_of(text: str | None, names: Iterable[str]) -> str | None:
+    """だれの空きを尋ねているか（施術者の名前。院長は「院長」）。だれとも決まらない・2人以上なら None。"""
+    body = normalize_input_text(text)
+    if not body:
+        return None
+    asked = {
+        name
+        for name, parts in _name_parts(names).items()
+        if any(re.search(re.escape(normalize_input_text(part)) + _OPENINGS_TAIL, body) for part in parts)
+    }
+    if re.search("院長" + _OPENINGS_TAIL, body):
+        asked.add("院長")
+    return next(iter(asked)) if len(asked) == 1 else None
+
+
 def names_practitioner(text: str | None, names: Iterable[str]) -> bool:
     return nominated_name(text, names) is not None
 

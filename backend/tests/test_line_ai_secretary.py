@@ -3815,14 +3815,15 @@ def _practitioner_db():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "message",
+    "message, by_words",
     [
-        "時田先生がいつも担当なんですけど？",
-        "だから時田先生の空いてる時間は？",
-        "だから時田先生だって！",
+        ("時田先生がいつも担当なんですけど？", False),
+        # 「◯◯先生の空いてる時間は？」は、AI の読み取りが無くても文だけで拾う（正解 D21・2026-12-25 の実機）
+        ("だから時田先生の空いてる時間は？", True),
+        ("だから時田先生だって！", False),
     ],
 )
-async def test_practitioner_designation_survives_natural_phrasing(message):
+async def test_practitioner_designation_survives_natural_phrasing(message, by_words):
     """助詞や語尾に関係なく担当指名を受け取る。
 
     正規表現だけの頃は、名字の後ろに「で」「にして」等が続く形しか通らず、
@@ -3830,8 +3831,8 @@ async def test_practitioner_designation_survives_natural_phrasing(message):
     """
     from app.api.line import _extract_requested_practitioner
 
-    # 正規表現だけでは拾えない言い方
-    assert await _extract_requested_practitioner(_practitioner_db(), message) is None
+    alone = await _extract_requested_practitioner(_practitioner_db(), message)
+    assert (alone.id if alone else None) == (1 if by_words else None)
     # 解析結果に指名があれば拾う
     found = await _extract_requested_practitioner(
         _practitioner_db(), message, {"practitioner": "時田"}

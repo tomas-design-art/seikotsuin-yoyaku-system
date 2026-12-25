@@ -84,7 +84,7 @@ class _Gemini:
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
 
 
-async def _reply(facts: dict, said: str) -> str:
+async def _reply(facts: dict, said: str, situation: str = "answer_question") -> str:
     async def quiet(*_args):
         return None
 
@@ -93,7 +93,7 @@ async def _reply(facts: dict, said: str) -> str:
         patch("app.config.settings.gemini_api_key", new="test"),
         patch.object(line_composer, "_notify_fallback", new=quiet),
     ):
-        return await line_composer.compose_reply("answer_question", facts)
+        return await line_composer.compose_reply(situation, facts)
 
 
 @pytest.mark.asyncio
@@ -114,3 +114,43 @@ async def test_no_opening_at_all_is_told_without_calling_it_full():
 async def test_a_true_answer_from_the_ai_is_sent_as_written():
     said = "15:00は埋まっておりますが、16:30でしたら空いております。"
     assert await _reply(TAKEN, said) == said
+
+
+# ─── 空きを数えていない場面で「埋まっている」と言わない ───
+
+# 会話テスト（2026-12-25）で実際に渡していた事実。空きは1つも数えていない
+UNCOUNTED = {
+    "patient_message": "やっぱ明日にして",
+    "conversation_goal": "明日12/17の時田先生の空き枠を確認し、60分の予約が可能か案内する",
+    "booking_form": {"filled": {"date": "2026-12-16", "time": "10:30"}, "missing": []},
+}
+
+
+@pytest.mark.parametrize("reply", [
+    "明日12/17(木)の時田先生ですが、あいにく終日ご予約が埋まっております。",
+    "明日は満席でございます。ほかのお日にちはいかがですか。",
+    "あいにく明日は空きがございません。",
+    "明日は予約がいっぱいです。",
+    "その日は空いておりません。",
+])
+@pytest.mark.parametrize("situation", ["ask_datetime", "ask_date_for_time", "ask_missing", "small_talk"])
+def test_a_day_nobody_counted_is_not_called_full(situation, reply):
+    assert line_composer._calls_a_day_full_without_counting(situation, UNCOUNTED, reply), reply
+
+
+@pytest.mark.parametrize("situation,facts,reply", [
+    ("ask_datetime", UNCOUNTED, "ご希望の日時をお知らせください。空きをお調べいたします。"),
+    ("ask_datetime", UNCOUNTED, "空き状況をお調べしますので、ご希望のお時間をお知らせください。"),
+    ("ask_time_for_date", DAY, "17日は15:30以降が埋まっております。13:00はいかがでしょうか。"),
+    ("answer_question", TAKEN, "15:00は埋まっておりますが、16:30でしたら空いております。"),
+    ("no_candidates", {"patient_message": "明日は？"}, "あいにく空きがございませんでした。"),
+    ("slot_taken", {"patient_message": "はい"}, "たった今、その枠が埋まってしまいました。"),
+])
+def test_a_counted_day_may_be_called_full(situation, facts, reply):
+    assert not line_composer._calls_a_day_full_without_counting(situation, facts, reply), reply
+
+
+@pytest.mark.asyncio
+async def test_the_program_asks_the_date_instead_of_calling_the_day_full():
+    text = await _reply(UNCOUNTED, "明日は終日ご予約が埋まっております。", situation="ask_datetime")
+    assert "埋まって" not in text and "日時" in text, text

@@ -33,6 +33,15 @@ _RIGHT_AWAY = re.compile(
 # 短くしたい言い方（分数なし）。AI が duration_flexible を落としたときの、コード側の受け皿。
 _SHORT_WORDS = re.compile(r"短い時間|短時間|短くなっても|短くても|短めでも|短めに|短くして|短くしたい|もう少し短|少し短|時間は短く")
 
+# 「何分なら空いていますか」「最大で」「いちばん長くできるところ」（正解 D22）。何分かを聞き返さず、その日のいちばん長い空きを答える。
+# 「できるだけ早く」「何分かかりますか」「何分前に着けば」は、施術時間の長さを聞いているのではない
+_ASKS_LONGEST = re.compile(
+    r"何分(?:くらい|ぐらい|ほど)?(?:なら|だったら|でしたら|であれば)"
+    r"|何分(?:くらい|ぐらい|ほど)?まで(?!に|遅|おく|待)"
+    r"|何分(?:くらい|ぐらい|ほど)?(?:でき|出来|取れ|とれ|いけ|空いて|あいて)"
+    r"|最大(?!何?人)|最長|(?:一番|1番|いちばん)長|(?:できる|出来る)(?:だけ|限り)長|なるべく長|目一杯|めいっぱい"
+)
+
 # 料金・領収書の質問に含まれる分数は、施術時間の言い直しとして読まない。
 _NOT_A_RESTATE_TOPIC = re.compile(r"料金|いくら|値段|金額|円|領収|レシート|保険証")
 
@@ -48,6 +57,11 @@ def right_away_requested(text: str) -> bool:
 def short_wording(text: str) -> bool:
     """分数を言わずに、施術時間を短くしたい・短くてもよいと言っているか。"""
     return bool(_SHORT_WORDS.search(unicodedata.normalize("NFKC", text or "")))
+
+
+def asks_longest(text: str) -> bool:
+    """何分取れるか・いちばん長く取れる所を聞いているか（正解 D22）。"""
+    return bool(_ASKS_LONGEST.search(re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))))
 
 
 def is_price_topic(text: str) -> bool:
@@ -104,17 +118,5 @@ def fit_confirm_plan(
         ask_about="ご予約",
         yes_no=True,
         keep=keep,
-        strict_times=True,
-    )
-
-
-def duration_and_time_question_plan(day_label: str | None) -> ReplyPlan:
-    """起点の時刻も分数も分からないまま「短くてもいい」と言われたとき（CD37）。文字で聞き返す。"""
-    facts = [f"{day_label}ですね。"] if day_label else []
-    return ReplyPlan(
-        facts=facts,
-        ask="何時ごろから、何分ほどのご希望でしょうか？",
-        ask_about="何分",
-        keep=[day_label] if day_label else [],
         strict_times=True,
     )

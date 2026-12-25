@@ -7,6 +7,7 @@ import re
 from datetime import date
 
 
+from app.services.clinic_faq import CALL_THE_CLINIC, CLINIC_PHONE
 from app.services.reply_plan import POLISH_PROMPT, PROMISES_STAFF_REPLY, ReplyPlan, done_plan
 
 logger = logging.getLogger(__name__)
@@ -195,7 +196,7 @@ def _slot_details(context: dict) -> str:
 
 
 # 答えを書けなかったとき。スタッフがあとから返す前提にせず、医院への電話を案内する（正解 A10・I2・I3）
-_CALL_THE_CLINIC = "大変申し訳ございません。\nお手数ですが、医院に直接お電話ください。"
+_CALL_THE_CLINIC = f"大変申し訳ございません。\n{CALL_THE_CLINIC}"
 
 
 def _fallback(situation: str, context: dict) -> str:
@@ -255,7 +256,10 @@ def _fallback(situation: str, context: dict) -> str:
     if situation == "ask_date_for_time":
         return f"{context.get('time', 'その時間')}ですね。ご希望の日を教えてください。"
     if situation == "cancel_failed":
-        return "申し訳ございません。キャンセル処理を完了できませんでした。\nもう一度お試しいただくか、医院に直接お電話ください。"
+        return (
+            "申し訳ございません。キャンセル処理を完了できませんでした。\n"
+            f"もう一度お試しいただくか、医院に直接お電話ください（{CLINIC_PHONE}）。"
+        )
     if situation == "cancel_aborted":
         return "承知しました。キャンセルは取りやめました。"
     if situation == "change_target_missing":
@@ -644,6 +648,23 @@ def _calls_an_occupied_time_open(context: dict, reply: str) -> bool:
     return False
 
 
+# 日時・メニューなどを聞く場面と雑談。空きを数えずに AI へ書かせている
+_ASKING_SITUATIONS = {
+    "ask_datetime", "ask_date_for_time", "ask_time_for_date", "ask_missing", "ask_menu",
+    "usual_accepted", "parse_failed", "small_talk", "waiting_ack",
+}
+_CALLS_IT_FULL = re.compile(
+    r"埋まって(?:い|お|しま)|満席|満員|空き(?:が|は|も)(?:ござい|あり)ません|空いて(?:おり|い)ません"
+    r"|(?:予約|枠|お席)(?:が|は|で|も)?いっぱい|いっぱい(?:です|でござい|となって|になって)"
+)
+
+
+def _calls_a_day_full_without_counting(situation: str, context: dict, reply: str) -> bool:
+    """空きを数えていない場面で「埋まっております」と言い切っていないか（会話テスト 2026-12-25：日時を聞くだけの場面で、
+    空いている日を「終日埋まっております」と断っていた）。"""
+    return situation in _ASKING_SITUATIONS and _openings(context) is None and bool(_CALLS_IT_FULL.search(reply))
+
+
 def _openings_answer(context: dict) -> str:
     """空きの質問への答えの骨格。聞かれた時刻が取れるかと、案内できる枠だけを言う（理由は決めつけない・正解 CD25）。"""
     rows = [str(row.get("label")) for row in context.get("available_candidates") or [] if row.get("label")]
@@ -1006,7 +1027,7 @@ async def compose_reply(situation: str, context: dict) -> str:
                 if _calls_an_occupied_time_open(context, text):
                     reason = "occupied_time"
                     continue
-                if _has_unsupported_claim(context, text):
+                if _has_unsupported_claim(context, text) or _calls_a_day_full_without_counting(situation, context, text):
                     reason = "unsupported_claim"
                     continue
                 if _has_wrong_booking_outcome(situation, text):
