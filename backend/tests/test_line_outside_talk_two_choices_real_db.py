@@ -746,7 +746,7 @@ async def test_change_goes_on_with_what_was_said(name, count):
         assert NEW not in _labels(sent), sent
         if count == 2:
             assert (await _saved(sessions, uid))["mode"] == "autopilot_change_select", sent
-            sent = await _press(sessions, uid, sent, _md(_day(5)), route)
+            sent = await _press(sessions, uid, sent, f"{_day(5):%m/%d}", route)
         if name in {"日付と時刻お願い", "時刻だけ", "分数", "担当", "全部"}:
             assert _labels(sent) == ["はい", "いいえ"], sent
             assert f"{_day(5).month}/{_day(5).day}" in _text(sent) or f"{_day(5):%Y/%m/%d}" in _text(sent), "元の日時が無い"
