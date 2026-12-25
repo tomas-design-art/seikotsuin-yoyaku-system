@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from app.services.clinic_faq import CALL_THE_CLINIC, CLINIC_PHONE
+
 PARTY = "party"  # 本人の予約に、ほかの人も一緒に来たい
 OTHER_PERSON = "other_person"  # 本人ではない人の予約の話
 _SENTENCE = re.compile(r"[^。!?！？\n]+[。!?！？]*")
@@ -135,11 +137,11 @@ _ALREADY_BOOKED = re.compile(r"予約(?:し|を?取っ|が?入っ)て(?:い)?(?:
 _BUT_ALONE = re.compile(r"(?:は|が|なく|けど|から|やっぱり|やはり)[、\s]*(?:1|一|ひと)\s*(?:人|名|り)(?:で(?!も)|に|だけ|のみ)")
 
 #: 確認と確定の文に入れる一文（A50・Q10）
-ONE_PERSON_NOTE = "このご予約は1名分です。複数名分は、医院へのお電話で承ります。"
+ONE_PERSON_NOTE = f"このご予約は1名分です。複数名分は、医院へのお電話で承ります（{CLINIC_PHONE}）。"
 #: 確定した直後の「2人分お願いします」への答え（CD05）
-ONE_PERSON_BOOKED_NOTE = "確定したご予約は1名分です。複数名分は、お手数ですが、医院に直接お電話ください。"
+ONE_PERSON_BOOKED_NOTE = f"確定したご予約は1名分です。複数名分は、{CALL_THE_CLINIC}"
 #: 別の人の予約の話への答え（A85・IN43）
-OTHER_PERSON_NOTE = "ご本人以外の方のご予約は、LINEでは承っておりません。お手数ですが、医院に直接お電話ください。"
+OTHER_PERSON_NOTE = f"ご本人以外の方のご予約は、LINEでは承っておりません。{CALL_THE_CLINIC}"
 
 
 def _split_whose_requests(sentence: str) -> list[str]:

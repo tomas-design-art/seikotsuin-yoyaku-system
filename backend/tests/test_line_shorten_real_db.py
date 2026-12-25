@@ -119,12 +119,13 @@ async def _tomorrow_asked_and_refused(sessions, uid) -> list[dict]:
 
 @pytest.mark.asyncio
 async def test_thirty_minutes_after_a_refusal_is_offered_from_the_requested_time_with_start_and_minutes():
-    """明日15:00の60分が取れない → 「30分でもだめですか？」。起点は言われた15:00（朝ではない）。
-    案内が1つなら案内の文が確認を兼ねる：「15:30〜でしたら時田先生で30分の施術が可能です」「ご予約されますか？」。"""
+    """明日15:00の60分が取れない → 取れる短い枠を先に案内する（D21）。起点は言われた15:00（朝ではない）。
+    案内が1つなら案内の文が確認を兼ねる：「15:30〜でしたら時田先生で30分の施術が可能です」「ご予約されますか？」（CD35）。
+    続けて「30分でもだめですか？」と言われたら、その枠の確認を出す。"""
     async with clinic() as (sessions, ids):
         uid, patient_id, _menus = await _start(sessions, ids)
         await _tokita_only_gap(sessions, ids, TOMORROW)
-        await _tomorrow_asked_and_refused(sessions, uid)
+        refused = await _tomorrow_asked_and_refused(sessions, uid)
         sent, _ = await _say_at(
             sessions, uid, _now(10, 16), "30分でもだめですか？",
             # Gemini は日付・時刻を読まない（会話の履歴を渡していない）。質問と読んでも、分数は規則が拾う
@@ -134,10 +135,13 @@ async def test_thirty_minutes_after_a_refusal_is_offered_from_the_requested_time
         state = await _state(sessions, uid)
         before = _booked(await _reservations(sessions, patient_id), TOMORROW)
 
-    text = _text(sent)
+    offered, text = _text(refused), _text(sent)
+    assert "60分の空きがございません" in offered, offered
+    assert "15:30〜" in offered and "30分" in offered and "ご予約されますか" in offered, offered
     assert state["mode"] == "autopilot_booking_confirm", text
-    assert "15:30" in text and "30分" in text and "ご予約されますか" in text, text
-    assert "朝" not in text and "09:00" not in text and "9:00" not in text, text
+    assert "15:30〜16:00" in text and "お取りしてよろしいですか" in text, text
+    for said in (offered, text):
+        assert "朝" not in said and "09:00" not in said and "9:00" not in said, said
     request = state["draft"]
     assert request["time"] == "15:30" and request["duration_minutes"] == 30
     assert before == [], "確認の「はい」の前に予約は作らない（D13）"
@@ -221,7 +225,7 @@ async def test_the_requested_time_itself_is_offered_first_when_the_shorter_lengt
         state = await _state(sessions, uid)
 
     assert state["mode"] == "autopilot_booking_confirm", _text(sent)
-    assert "15:00" in _text(sent) and "30分" in _text(sent)
+    assert "15:00〜15:30" in _text(sent) and "お取りしてよろしいですか" in _text(sent), _text(sent)
 
 
 @pytest.mark.asyncio
@@ -247,11 +251,15 @@ async def test_asking_without_minutes_offers_the_longest_that_fits_and_mentions_
 
 
 @pytest.mark.asyncio
-async def test_asking_without_minutes_when_no_time_is_known_asks_time_and_minutes_in_text():
-    """起点の時刻が無い（日だけ）で「短くてもいい」：時刻と何分かを文字で聞き返す。日付は落とさない（CD37）。"""
+async def test_asking_without_minutes_when_no_time_is_known_answers_with_the_longest_openings_of_the_day():
+    """起点の時刻が無い（日だけ）で「短くてもいい」：何分かを聞き返さず、その日のいちばん長い空きを案内する（D22）。"""
     async with clinic() as (sessions, ids):
-        uid, patient_id, _menus = await _start(sessions, ids)
-        await _say_at(sessions, uid, _now(10, 15), "明日お願いします", _new(None, day=TOMORROW))
+        uid, patient_id, menus = await _start(sessions, ids)
+        await _set_usual_practitioner(sessions, patient_id, menus["muscle"], ids["tokita"])
+        await _block(sessions, ids["tokita"], TOMORROW, "09:00", "14:40")
+        await _block(sessions, ids["tokita"], TOMORROW, "15:10", "21:00")
+        usual, _ = await _say_at(sessions, uid, _now(10, 15), "明日お願いします", _new(None, day=TOMORROW))
+        await _press_at(sessions, uid, _now(10, 15), usual, "はい")
         sent, _ = await _say_at(
             sessions, uid, _now(10, 16), "短い時間でもいいのでできませんか？",
             {"intent": "question", "has_reservation_intent": False, "constraints": ["duration_flexible"]},
@@ -259,7 +267,8 @@ async def test_asking_without_minutes_when_no_time_is_known_asks_time_and_minute
         state = await _state(sessions, uid)
 
     text = _text(sent)
-    assert "何分" in text, text
+    assert "14:40" in text and "30分" in text, text
+    assert "何分" not in text, f"何分かを聞き返さない: {text}"
     assert state["draft"]["date"] == TOMORROW.isoformat()
 
 

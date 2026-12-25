@@ -731,17 +731,18 @@ async def test_cd53_tomorrow_read_as_restart_during_a_change_is_taken_by_the_cod
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("already_apologized", [False, True])
+@pytest.mark.parametrize("ueda_is_full", [False, True])
 @pytest.mark.parametrize("text, asks", [("今日は無理です", "何日"), ("やっぱり明日にしてください", "明日は何時")])
-async def test_p31_after_the_shorter_plan_for_today_the_refusal_is_apologized_for_once(text, asks, already_apologized):
+async def test_p31_after_the_shorter_plan_for_today_the_refusal_is_apologized_for_once(text, asks, ueda_is_full):
     """P31×A98・A99：今日15時が取れず「30分でもだめですか？」で今日の短縮の確認が出ているとき。取消にしない。
-    おわびは会話の中で1回（CD50）。はじめに「本日はご案内できる枠がございません。申し訳ございません。」と伝えていれば重ねない。"""
+    おわびは会話の中で1回（CD50）。どちらの担当も60分で取れない日も、時田の30分の空きを先に案内する（D21）ので、
+    はじめの返事はおわびで終わらない。はじめの返事と最後の返事をあわせて、おわびがちょうど1回になることを見る。"""
     async with clinic() as (sessions, ids):
         uid, _patient_id, own, _menus = await shorten._ready(sessions, ids)
         await _block(sessions, ids["tokita"], TODAY, "09:00", "16:10")
         await _block(sessions, ids["tokita"], TODAY, "16:40", "21:00")
-        await _block(sessions, ids["ueda"], TODAY, "09:00", "21:00" if already_apologized else "15:00")
-        if not already_apologized:
+        await _block(sessions, ids["ueda"], TODAY, "09:00", "21:00" if ueda_is_full else "15:00")
+        if not ueda_is_full:
             await _block(sessions, ids["ueda"], TODAY, "17:00", "21:00")
         first, _ = await shorten._ask_today_3pm(sessions, uid)
         await _say_at(sessions, uid, _now(10, 16), "30分でもだめですか？", _change())
@@ -755,8 +756,7 @@ async def test_p31_after_the_shorter_plan_for_today_the_refusal_is_apologized_fo
     reply = _text(sent)
     assert before["mode"] == "autopilot_change_confirm", before
     assert control.await_count == 0
-    assert ("申し訳" in _text(first)) is already_apologized, _text(first)
-    assert (_CHANGE_APOLOGY in reply) is not already_apologized, reply
+    assert _text(first).count("申し訳") + reply.count(_CHANGE_APOLOGY) == 1, (_text(first), reply)
     assert asks in reply and "キャンセル" not in reply, reply
     assert state["mode"] == "autopilot_change_datetime" and not _candidates(state)
     assert not state["draft"].get("autopilot_change_start_time_iso"), "今日の短縮の案を持ち越さない（CD49）"

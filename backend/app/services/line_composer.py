@@ -7,6 +7,7 @@ import re
 from datetime import date
 
 
+from app.services.clinic_faq import CALL_THE_CLINIC, CLINIC_PHONE
 from app.services.reply_plan import POLISH_PROMPT, PROMISES_STAFF_REPLY, ReplyPlan, done_plan
 
 logger = logging.getLogger(__name__)
@@ -195,7 +196,7 @@ def _slot_details(context: dict) -> str:
 
 
 # 答えを書けなかったとき。スタッフがあとから返す前提にせず、医院への電話を案内する（正解 A10・I2・I3）
-_CALL_THE_CLINIC = "大変申し訳ございません。\nお手数ですが、医院に直接お電話ください。"
+_CALL_THE_CLINIC = f"大変申し訳ございません。\n{CALL_THE_CLINIC}"
 
 
 def _fallback(situation: str, context: dict) -> str:
@@ -255,7 +256,10 @@ def _fallback(situation: str, context: dict) -> str:
     if situation == "ask_date_for_time":
         return f"{context.get('time', 'その時間')}ですね。ご希望の日を教えてください。"
     if situation == "cancel_failed":
-        return "申し訳ございません。キャンセル処理を完了できませんでした。\nもう一度お試しいただくか、医院に直接お電話ください。"
+        return (
+            "申し訳ございません。キャンセル処理を完了できませんでした。\n"
+            f"もう一度お試しいただくか、医院に直接お電話ください（{CLINIC_PHONE}）。"
+        )
     if situation == "cancel_aborted":
         return "承知しました。キャンセルは取りやめました。"
     if situation == "change_target_missing":

@@ -861,6 +861,71 @@ async def build_fit_options(
     return options[:max_results]
 
 
+async def build_longest_openings(
+    db: AsyncSession,
+    target_date: date,
+    practitioner_id: int | None,
+    *,
+    max_minutes: int,
+    min_minutes: int,
+    window_start_min: int | None = None,
+    window_end_min: int | None = None,
+    max_results: int = 3,
+    exclude_reservation_id: int | None = None,
+    avoid_patient_id: int | None = None,
+) -> list[FitOption]:
+    """その日・その担当（None ならどの担当でも）の空き枠を、長く取れる順（同じ長さなら早い順）に返す（正解 D21・D22）。
+
+    空きの数え方は build_fit_options と同じ（次の予約・止めている時間・勤務終了・閉院まで。今日は最早の開始より前にしない）。
+    施術時間は5分刻みに切り捨てた空きで、max_minutes まで。min_minutes に足りない空きは出さない。
+    window は言われた時間帯（始まりと終わり）。その中に収まる分だけを数える（ほかの候補の探し方と同じ）。
+    """
+    query = select(Practitioner).where(Practitioner.bookable())
+    if practitioner_id is not None:
+        query = query.where(Practitioner.id == practitioner_id)
+    practitioners = list((await db.execute(query)).scalars().all())
+    if not practitioners or max_minutes < min_minutes or min_minutes <= 0:
+        return []
+    bh = await get_business_hours_for_date(db, target_date)
+    if not bh.is_open:
+        return []
+    bh_start, bh_end = bh.to_minutes()
+    lower = max(bh_start, window_start_min or 0)
+    now = now_jst()
+    if target_date == now.date():
+        lower = max(lower, earliest_same_day_start_min(now))
+
+    options: list[FitOption] = []
+    for info in await _load_day_infos_beside_own(
+        db,
+        target_date,
+        practitioners,
+        exclude_reservation_id=exclude_reservation_id,
+        avoid_patient_id=avoid_patient_id,
+    ):
+        if not info.is_working:
+            continue
+        for block_start, block_end in _free_blocks(info, bh_start, bh_end):
+            start = _ceil_step(max(block_start, lower))
+            run = (block_end if window_end_min is None else min(block_end, window_end_min)) - start
+            minutes = min(max_minutes, _floor_step(run))
+            if minutes < min_minutes:
+                continue
+            options.append(
+                FitOption(
+                    target_date,
+                    info.practitioner.id,
+                    info.practitioner.name,
+                    start,
+                    run,
+                    minutes,
+                    minutes < max_minutes,
+                )
+            )
+    options.sort(key=lambda o: (-o.minutes, o.start_min))
+    return options[:max_results]
+
+
 async def build_today_options(
     db: AsyncSession,
     target_date: date,

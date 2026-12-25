@@ -39,7 +39,7 @@ def asks(topic: str, quote: str, **read) -> dict:
     ("access", ["戸越4-5-9", "戸越公園駅", "戸越駅", "徒歩5分"]),
     ("insurance", ["急性の痛みやケガ"]),
     ("insurance_card", ["マイナ保険証", "ご利用いただけません"]),
-    ("walk_in", ["予約優先です。"]),
+    ("walk_in", ["ご予約なしでもお越しいただけます", "お時間どおり", "合間", "03-6426-6974", "窓口", "ご相談ください"]),
     ("first_visit_time", ["60〜90分"]),
     ("pain", ["痛みを伴う", "強さは調節"]),
     ("other_clinics", ["併用はできません"]),
@@ -51,7 +51,8 @@ def asks(topic: str, quote: str, **read) -> dict:
     ("wheelchair", ["ベッドまで歩いて"]),
     ("home_visit", ["対応しておりません"]),
     ("last_reception", ["20:00", "18:00"]),
-    ("phone", ["お電話ください"]),
+    ("phone", ["お電話ください", "03-6426-6974"]),
+    ("phone_number", ["03-6426-6974"]),
 ])
 def test_each_answer_says_what_the_clinic_decided(topic, facts):
     assert all(fact in clinic_faq.CLINIC_ANSWERS[topic].answer for fact in facts)
@@ -150,7 +151,7 @@ async def test_a_question_while_cancelling_leaves_the_booking():
         sent, _ = await say(sessions, uid, "ちなみに予約なしでも行けますか？", asks("walk_in", "予約なしでも行けますか？"))
         kept = await _get(sessions, rid)
 
-    assert sent[0]["text"].startswith("予約優先です。") and sent[1:] == asked[-1:]
+    assert sent[0]["text"] == clinic_faq.CLINIC_ANSWERS["walk_in"].answer and sent[1:] == asked[-1:]
     assert kept.status == "CONFIRMED"
 
 
@@ -431,3 +432,91 @@ async def test_a_question_before_the_name_is_answered_and_the_name_is_asked_agai
     assert clinic_faq.CLINIC_ANSWERS[topic].answer in _text(sent), _text(sent)
     assert "お名前" in _text(sent) and "電話番号" in _text(sent)
     assert after["mode"] == "autopilot_setup_name_phone" and not after["draft"].get("setup_name")
+
+
+# ─── 医院の電話番号・予約なしの来院（正解 B10・B11。オーナー 2026-12-25） ───
+
+NUMBER = "03-6426-6974"
+
+
+def test_the_walk_in_answer_is_not_a_flat_statement_of_priority():
+    assert "予約優先" not in clinic_faq.CLINIC_ANSWERS["walk_in"].answer
+
+
+@pytest.mark.parametrize("words", [
+    "電話番号は？", "電話番号教えて", "だから電話番号教えて", "医院に電話したいから、電話番号教えて", "そちらの電話番号を知りたいです",
+    "電話番号わかりますか", "電話番号", "お電話番号を教えていただけますか？", "電話したいんですが何番ですか？",
+])
+@pytest.mark.parametrize("read", [
+    {**QUESTION, "faq": [{"topic": "phone", "quote": "電話番号"}]}, {**QUESTION, "faq": []}, {"intent": "other"},
+])
+def test_asking_for_the_number_is_never_sent_to_the_phone_without_it(words, read):
+    """AI が「電話で承る用件」と読んでも、どの質問とも読まなくても、番号を答える。"""
+    assert [item["topic"] for item in clinic_faq.topics_asked(words, read)] == ["phone_number"]
+
+
+@pytest.mark.parametrize("words", [
+    "電話番号が変わりました", "電話番号は090-0000-0000です", "登録してある電話番号は何番ですか", "私の電話番号わかりますか", "電話番号を変更したい",
+    "明日電話します", "15時でお願いします",
+])
+def test_talking_about_ones_own_number_is_not_asking_for_the_clinics(words):
+    assert clinic_faq.topics_asked(words, {"intent": "question", "faq": []}) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scene", [_confirming, _choosing, _asked_for_a_day])
+@pytest.mark.parametrize("words", ["電話番号は？", "医院に電話したいから、電話番号教えて"])
+async def test_the_number_is_answered_and_the_same_question_comes_back(monkeypatch, scene, words):
+    """2026-12-25 の実機：番号を尋ねた文を「手続きをやめる」と読んで、下書きを捨てた。"""
+    async def stop(*_args, **_kwargs):
+        return {"action": "abandon_booking", "confidence": "high"}
+
+    async with clinic() as (sessions, _ids):
+        uid, *_, asked = await scene(sessions)
+        before = await _saved(sessions, uid)
+        monkeypatch.setattr(line, "classify_conversation_control", stop)
+        sent, _ = await say(sessions, uid, words, asks("phone", words))
+        after = await _saved(sessions, uid)
+
+    assert sent[0]["text"] == clinic_faq.CLINIC_ANSWERS["phone_number"].answer and sent[1:] == asked[-1:], sent
+    _same_conversation(before, after)
+
+
+@pytest.mark.asyncio
+async def test_a_yes_with_the_question_about_the_number_still_books():
+    async with clinic() as (sessions, _ids):
+        uid, patient_id, _asked = await _confirming(sessions)
+        sent, _ = await say(
+            sessions, uid, "はい。電話番号は？", asks("phone", "電話番号は？", polarity="affirmative")
+        )
+        booked = await _reservations(sessions, patient_id)
+
+    assert [r.status for r in booked] == ["CONFIRMED"] and NUMBER in _text(sent), _text(sent)
+
+
+def test_every_guidance_to_call_the_clinic_carries_the_number():
+    """「医院に直接お電話ください」と書いて番号を書かない場所を、もう作らない（正解 B10）。"""
+    from pathlib import Path
+
+    app = Path(line.__file__).parents[1]
+    bare = [
+        f"{path.name}:{number}"
+        for path in sorted(app.rglob("*.py"))
+        for number, row in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if "直接お電話ください" in row and not row.lstrip().startswith(("#", "-"))
+        and "CLINIC_PHONE" not in row and "keep" not in row
+    ]
+    assert not bare, bare
+
+
+@pytest.mark.parametrize("text, answered_with", [
+    ("女性スタッフの指名はできますか？", "phone"),
+    ("女性の先生を指名できますか", "phone"),
+    ("男性の施術者を指名したいのですが、できますか", "phone"),
+    ("女性を指名できますか？", "phone"),
+    ("先生の指名はできますか？", "nomination"),
+    ("女性でも指名できますか？", "nomination"),
+])
+def test_a_wish_for_a_woman_or_a_man_is_not_answered_with_you_can_nominate(text, answered_with):
+    """女性・男性の施術者がいるかは答えの一覧に無い。「ご指名は可能です」と答えると、いると受け取られる（原則3・Q27）。"""
+    assert [item["topic"] for item in clinic_faq.topics_asked(text, asks("nomination", text))] == [answered_with]

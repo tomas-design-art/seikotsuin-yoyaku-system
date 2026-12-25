@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.reservation import Reservation
 from app.services.clinic_context import format_date_jp
+from app.services.clinic_faq import CLINIC_PHONE
 from app.services.reply_plan import ReplyPlan
 from app.utils.datetime_jst import JST
 
@@ -23,8 +24,8 @@ HOTPEPPER_CHANNEL = "HOTPEPPER"
 # source_ref のうち、ホットペッパーの予約番号ではないもの：LINE から入れた予約（line:）と、見本のデータを作る道具（demo-・stg-）。
 # 予約番号の形（英字と数字の並び）では見分けない。形が変わったときに、取り消してしまう側へ外れないため（Claude Code が決めたこと）
 _OWN_SOURCE_PREFIXES = ("line:", "demo-", "stg-")
-_GUIDE = "ホットペッパーからのご予約のため、変更・キャンセルはホットペッパーかお電話でお願いいたします。"
-_GUIDE_KEEP = ["ホットペッパーからのご予約", "変更・キャンセル", "ホットペッパーかお電話"]
+_GUIDE = f"ホットペッパーからのご予約のため、変更・キャンセルはホットペッパーかお電話でお願いいたします（{CLINIC_PHONE}）。"
+_GUIDE_KEEP = ["ホットペッパーからのご予約", "変更・キャンセル", "ホットペッパーかお電話", CLINIC_PHONE]
 
 
 class HotpepperBookingError(Exception):
