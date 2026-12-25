@@ -38,6 +38,7 @@ from app.models.reservation import Reservation
 from app.models.weekly_schedule import WeeklySchedule
 from app.services import line_state
 from app.utils.datetime_jst import JST
+from tests.conftest import days_from_today
 
 TOKITA = "見本 時田"  # 院長（いつもの担当）
 UEDA = "見本 上田"
@@ -83,14 +84,8 @@ async def clinic():
 
 
 def _day(offset: int = 5) -> date:
-    """今日から offset 日あとの、祝日でない日。祝日は休診になるので避ける（10/12 スポーツの日で気づいた）。"""
-    import holidays
-
-    japan = holidays.Japan()
-    day = (datetime.now(JST) + timedelta(days=offset)).date()
-    while day in japan:
-        day += timedelta(days=7)
-    return day
+    """今日から offset 日あと。このテストの間は祝日もふだんの日なので、休診には当たらない。"""
+    return days_from_today(offset)
 
 
 def _at(day: date, hhmm: str) -> datetime:

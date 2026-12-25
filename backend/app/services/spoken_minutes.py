@@ -46,6 +46,22 @@ _TAKEN_BACK_AFTER = re.compile(
     r"\s*(?:コース)?\s*(?:(?:で|じゃ|では)なく|(?:を|は)やめ|(?:だと|では|じゃ|は)\s*(?:ちょっと|少し|すこし)?\s*(?:短|長|足り)"
     r"|より(?!も?\s*(?:短|長)))"
 )
+# 案内された枠の長さを指しているだけで、希望ではない言い方（正解 D24）。「20分枠以外空いてないってこと？」「20分しか空いてないの？」
+# 「20分だけですか？」「20分だと短いです」「20分より長くできますか」。
+# 「30分しか取れないんですけど」「30分しか時間がなくて」「20分だけでもお願いします」は希望なので、聞き返す形のときだけ
+ASKED_BACK = r"(?:の(?!で|に|は|が|を)|ん(?:です)?(?:か(?!も)|ね)|です(?:か|ね)|か(?!も)|ね|って|[?!])"
+_POINTS_AT = re.compile(
+    r"\s*(?:の)?(?:コース|枠|お?時間|施術)?\s*(?:"
+    r"以外"
+    r"|しか\s*(?:空い|あい|空き|あき|取れ|とれ|でき|出来|入れ|無|な)[^、。!?\n]{0,6}?(?:ない|無い|ません)" + ASKED_BACK +
+    r"|しか\s*(?:ない|無い|ありません)" + ASKED_BACK +
+    r"|(?:だけ|のみ)(?:なの|なん(?:です)?か|です(?:か|ね|よね)|って|\s*[?])"
+    # 「60分じゃなくて大丈夫です」は、その長さでなくてもかまわないという話（言い直しでも、案内した枠への不満でもない）
+    r"|(?:で|じゃ|では)なく(?!ても?\s*(?:大丈夫|だいじょうぶ|いい|良い|よい|平気|構|かま))|(?:を|は)やめ"
+    r"|(?:だと|では|じゃ|は)\s*(?:ちょっと|少し|すこし)?\s*(?:短|長|足り(?:な|ま))"
+    r"|より(?:も)?\s*(?:もっと|もう少し|少し)?\s*長"
+    r")"
+)
 # 「60分から30分に」：から の前が今の長さ、に・へ の付いた後ろが希望。「30分から60分くらいで」は幅なので、今までどおり先のほう
 _CHANGED_FROM = re.compile(r"\s*(?:コース)?から\s*")
 _CHANGED_TO = re.compile(r"\s*(?:コース)?(?:に|へ)")
@@ -89,6 +105,7 @@ def stated_length(text: str, *, shortest: int, longest: int) -> int | None:
 
     「○○分」は、これまでどおり続く言葉を見ない。「○時間」は、頼む言い方のときだけ（「1時間しか寝てなくて」を施術時間にしない）。
     言い直しているとき（「30分じゃなくて60分」）は、あとに言ったほう（正誤表 P30・P31 の A14）。
+    案内された枠の長さを指しているだけのもの（「20分枠以外空いてないの？」）は希望ではないので、飛ばす（正解 D24）。
     """
     normalized = unicodedata.normalize("NFKC", text or "")
     said = [
@@ -100,8 +117,20 @@ def stated_length(text: str, *, shortest: int, longest: int) -> int | None:
     for index, (minutes, match) in enumerate(said):
         if index + 1 < len(said) and _replaced(normalized, match, said[index + 1][1]):
             continue
+        if _POINTS_AT.match(normalized, match.end()):
+            continue
         return minutes if shortest <= minutes <= longest else None
     return None
+
+
+def lengths_are_not_wished(text: str) -> bool:
+    """文に長さがあり、その全部が案内された枠の長さを指しているだけか（「20分しか空いてないの？」・正解 D24）。
+
+    このときは、AI が案内した分数を施術時間の希望として返してきても使わない。
+    """
+    normalized = unicodedata.normalize("NFKC", text or "")
+    matches = [match for minutes, match in _lengths(normalized) if minutes >= 10]
+    return bool(matches) and all(_POINTS_AT.match(normalized, match.end()) for match in matches)
 
 
 def all_lengths(text: str) -> list[int]:

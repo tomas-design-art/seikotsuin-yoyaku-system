@@ -155,12 +155,12 @@ async def test_a_named_practitioner_gets_only_that_practitioners_short_openings(
 
     text = _text(sent)
     assert _shown(state) == [("14:40", "時田", 20), ("15:40", "時田", 20)], text
-    assert "上田" not in text and "60分" in text and "20分" in text, text
+    assert "上田" not in text and "先生は、もう20分のお時間しか空いておりません。申し訳ございません。" in text, text
 
 
 @pytest.mark.asyncio
 async def test_a_single_short_opening_is_asked_with_yes_or_no_and_booked():
-    """案内が1つなら、案内の文が確認を兼ねる（CD35）。「1時間は取れませんが、15:00〜でしたら40分で…いかがですか」。"""
+    """案内が1つなら、案内の文が確認を兼ねる（CD35）。言い方は正解 D23。"""
     async with clinic() as (sessions, ids):
         uid, patient_id, _menus = await _start(sessions, ids)
         await _busy_tokita(sessions, ids, DAY, ("15:00", "15:40"))
@@ -171,8 +171,8 @@ async def test_a_single_short_opening_is_asked_with_yes_or_no_and_booked():
 
     text = _text(sent)
     assert state["mode"] == "autopilot_booking_confirm", text
-    assert "60分" in text and "空きがございません" in text, f"頼まれた施術時間は取れないことも伝える: {text}"
-    assert "15:00〜" in text and "40分" in text, text
+    assert "もう15:00から40分しか空いておりません。申し訳ございません。" in text, f"頼まれた施術時間は取れないことも伝える: {text}"
+    assert "短いお時間でもよろしければ" in text and "15:00〜の40分" in text, text
     assert _booked(rows, DAY) == ["15:00-15:40"]
 
 
@@ -339,8 +339,8 @@ async def test_without_a_wished_practitioner_the_longest_opening_of_anyone_is_of
         )
 
     text = _text(sent)
-    assert "60分の空きがございません" in text and "最大40分" in text, text
-    assert "先生の60分の空き" not in text, f"担当を決めていない人に、だれかの空きだけの話をしない: {text}"
+    assert "12/23(水)は、もう長くても40分のお時間しか空いておりません。申し訳ございません。" in text, text
+    assert "先生は、もう" not in text, f"担当を決めていない人に、だれかの空きだけの話をしない: {text}"
     assert shown == [("11:00", "上田", 40), ("15:00", "時田", 20)], text
     assert "11:00〜" in _text(asked) and "40分" in _text(asked) and "上田" in _text(asked), _text(asked)
     assert state["mode"] == "autopilot_booking_confirm", _text(asked)
@@ -837,9 +837,9 @@ async def test_how_long_from_a_time_says_from_when(words, time_text, gaps, start
 @pytest.mark.parametrize(
     "words, constraint, scope",
     [
-        ("明日の午後、60分でお願いします", "window:12:00-24:00", "午後は"),
-        ("明日の13時以降で、60分お願いします", "after:13:00", "13:00以降は"),
-        ("明日の13時から17時の間で、60分お願いします", "window:13:00-17:00", "13:00〜17:00は"),
+        ("明日の午後、60分でお願いします", "window:12:00-24:00", "午後"),
+        ("明日の13時以降で、60分お願いします", "after:13:00", "13:00以降"),
+        ("明日の13時から17時の間で、60分お願いします", "window:13:00-17:00", "13:00〜17:00"),
     ],
 )
 async def test_no_opening_in_the_asked_hours_is_not_said_of_the_whole_day(words, constraint, scope):
@@ -854,7 +854,7 @@ async def test_no_opening_in_the_asked_hours_is_not_said_of_the_whole_day(words,
 
     text = _text(sent)
     assert "14:40〜" in text and "20分" in text, text
-    assert re.search(rf"{re.escape(scope)}[^。]*60分の空きがございません", text), text
+    assert re.search(rf"{re.escape(scope)}ですと、[^。]*もう14:40から20分しか空いておりません", text), text
 
 
 @pytest.mark.asyncio
@@ -870,7 +870,7 @@ async def test_no_opening_in_the_asked_hours_is_not_said_of_the_whole_day_while_
 
     text = _text(sent)
     assert "14:40〜" in text and "20分" in text, text
-    assert re.search(r"午後は[^。]*60分の空きがございません", text), text
+    assert re.search(r"午後ですと、[^。]*もう14:40から20分しか空いておりません", text), text
 
 
 @pytest.mark.asyncio
@@ -887,7 +887,7 @@ async def test_looking_only_later_than_the_booking_is_not_said_of_the_whole_day(
 
     text = _text(sent)
     assert "12/23(水)は、" not in text, text
-    assert re.search(r"今のご予約より遅いお時間は[^。]*60分の空きがございません", text), text
+    assert re.search(r"12/23\(水\)で今のご予約より遅いお時間ですと、[^。]*20分のお時間しか空いておりません", text), text
 
 
 @pytest.mark.parametrize(
@@ -917,7 +917,7 @@ def test_wording_that_drops_the_searched_hours_is_rejected(count):
         {"date": DAY.isoformat(), "start": start, "duration_minutes": 20, "practitioner_name": "見本 時田", "label": f"12/23(水) {start}〜（担当: 見本 時田）"}
         for start in ("14:40", "15:40")[:count]
     ]
-    note = "12/23(水)の午後は、見本 時田先生の60分の空きがございませんが、20分でしたらご案内できます。"
+    note = "12/23(水)の午後ですと、見本 時田先生はもう20分のお時間しか空いておりません。申し訳ございません。"
     if count == 1:
         plan = line_api._fit_confirm_plan_for(rows[0], 20, unavailable_note=note)
         plan.keep.append("午後")
@@ -925,4 +925,4 @@ def test_wording_that_drops_the_searched_hours_is_rejected(count):
         plan = plan_for("offer_alternatives", {"alternatives": rows, "show_minutes": True, "fit_note": note, "fit_scope": "午後"})
     whole = plan.render()
     assert plan.rejects(whole) is None
-    assert plan.rejects(whole.replace("12/23(水)の午後は", "12/23(水)は"))
+    assert plan.rejects(whole.replace("12/23(水)の午後ですと", "12/23(水)ですと"))
