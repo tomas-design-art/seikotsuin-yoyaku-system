@@ -11,8 +11,12 @@ LLMの動きそのものを見たいテストは、テスト内で鍵を差し�
 from __future__ import annotations
 
 import zlib
+from datetime import timedelta
 
 import pytest
+
+from app.utils import holidays as jp_holidays
+from app.utils.datetime_jst import now_jst
 
 
 def pytest_addoption(parser):
@@ -29,6 +33,22 @@ def pytest_collection_modifyitems(config, items):
     mine = [item for item in items if zlib.crc32(item.nodeid.encode("utf-8")) % parts == part - 1]
     config.hook.pytest_deselected(items=list(set(items) - set(mine)))
     items[:] = mine
+
+
+@pytest.fixture(autouse=True)
+def _near_holidays_are_ordinary_days(request, monkeypatch):
+    """昨日から60日先までの祝日を、ふだんの日として扱う。
+
+    祝日は休診なので、「6日後に予約する」のような今日から数えるテストが、流す日によって落ちる（2026-12-26 に、6日後が
+    元日に当たって8件が落ちた）。祝日の扱いそのものは tests/test_holidays.py が本物の祝日で確かめる。
+    """
+    if request.module.__name__.endswith("test_holidays"):
+        return
+    real, today = jp_holidays._jp_holidays, now_jst().date()
+    near = {today + timedelta(days=n) for n in range(-1, 61)}
+    monkeypatch.setattr(
+        jp_holidays, "_jp_holidays", lambda year: {day: name for day, name in real(year).items() if day not in near}
+    )
 
 
 @pytest.fixture(autouse=True)

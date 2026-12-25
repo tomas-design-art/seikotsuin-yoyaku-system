@@ -83,14 +83,8 @@ async def clinic():
 
 
 def _day(offset: int = 5) -> date:
-    """今日から offset 日あとの、祝日でない日。祝日は休診になるので避ける（10/12 スポーツの日で気づいた）。"""
-    import holidays
-
-    japan = holidays.Japan()
-    day = (datetime.now(JST) + timedelta(days=offset)).date()
-    while day in japan:
-        day += timedelta(days=7)
-    return day
+    """今日から offset 日あと。60日先までの祝日はふだんの日として扱うので、休診には当たらない（tests/conftest.py）。"""
+    return (datetime.now(JST) + timedelta(days=offset)).date()
 
 
 def _at(day: date, hhmm: str) -> datetime:
