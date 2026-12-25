@@ -7157,6 +7157,7 @@ async def _offer_change_candidates(
     own_booking: dict | None = None,
     searched_practitioner_id: int | None = None,
     fit_note: str | None = None,
+    fit_scope: str = "",
 ) -> offered_slots.Offer:
     """変更先の候補を、新しい予約と同じ置き場とボタンで出す（案内した枠と予約が食い違わないように＝正解 D8）。
 
@@ -7203,6 +7204,7 @@ async def _offer_change_candidates(
         context["lead_note"] = lead_note
     if fit_note:
         context["fit_note"] = fit_note
+        context["fit_scope"] = fit_scope
     if requested_date:
         context["requested_date"] = _format_date_with_weekday_jp(requested_date)
     if searched and searched.name:
@@ -8116,6 +8118,7 @@ async def _send_change_openings(
     note: str,
     single_note: str,
     practitioner_id: int,
+    scope: str = "",
     lead_note: str | None = None,
     wanted: dict | None = None,
     wanted_minutes: int | None = None,
@@ -8139,6 +8142,7 @@ async def _send_change_openings(
             show_minutes=True,
             searched_practitioner_id=practitioner_id,
             fit_note=note,
+            fit_scope=scope,
         )
         return
     only = candidates[0]
@@ -8236,6 +8240,8 @@ async def _offer_change_short_openings(
     openings = openings[: _MAX_CHOICE_BUTTONS if named or not others else _MAX_CHOICE_BUTTONS - 1]
     rest = [] if named else [{**row, "duration_minutes": duration, "shortened": False} for row in others]
     label = _format_date_with_weekday_jp(target_date)
+    whose = openings[0].get("practitioner_name")
+    scope = _searched_hours(window, outside_current=outside_current)
     await _send_change_openings(
         db,
         user_id=user_id,
@@ -8246,9 +8252,10 @@ async def _offer_change_short_openings(
         text=text,
         menu_change=menu_change,
         note=_short_openings_note(
-            openings, day_label=label, practitioner_name=openings[0].get("practitioner_name"), duration=duration
+            openings, day_label=label, practitioner_name=whose, duration=duration, scope=scope
         ),
-        single_note=f"{_short_openings_fact(label, openings[0].get('practitioner_name'), duration)}。",
+        single_note=f"{_short_openings_fact(label, whose, duration, scope)}。",
+        scope=scope,
         practitioner_id=preferred_id,
         lead_note=lead_note,
         wanted=wanted,
@@ -9220,16 +9227,47 @@ def _teacher(name: object) -> str:
     return said if not said or said.endswith(("先生", "院長")) else f"{said}先生"
 
 
-def _short_openings_fact(day_label: str, practitioner_name: object, duration: int) -> str:
-    """「12/26(土)は、時田先生の60分の空きがございません」。担当が決まっていなければ、だれのとは書かない。"""
+def _searched_hours(window: tuple[int | None, int | None], *, outside_current: bool = False) -> str:
+    """探した時間帯の言い方（「午後」「13:00以降」「13:00〜17:00」）。1日じゅう探したときは空。
+
+    時間帯の中だけを探したのに「その日は60分の空きがございません」と言うと、ほかの時間に空きがある日には事実と違う。
+    outside_current は「もっと早く／遅く」のとき。範囲は今の予約から数えたもので、患者さんは時刻を言っていない。
+    """
+    start, end = window[0] or None, window[1] if window[1] != 24 * 60 else None
+    if start is None and end is None:
+        return ""
+    if outside_current:
+        return "今のご予約より早いお時間" if start is None else "今のご予約より遅いお時間"
+    if any(minute is not None and minute % LINE_MINUTE_STEP for minute in (start, end)):
+        return "ご希望のお時間帯"
+    if (start, end) == (None, 12 * 60):
+        return "午前中"
+    if (start, end) == (12 * 60, None):
+        return "午後"
+
+    def clock(minute: int) -> str:
+        return f"{minute // 60:02d}:{minute % 60:02d}"
+
+    if end is None:
+        return f"{clock(start)}以降"
+    return f"{clock(end)}まで" if start is None else f"{clock(start)}〜{clock(end)}"
+
+
+def _short_openings_fact(day_label: str, practitioner_name: object, duration: int, scope: str = "") -> str:
+    """「12/26(土)は、時田先生の60分の空きがございません」。担当が決まっていなければ、だれのとは書かない。
+
+    scope は探した時間帯（「12/26(土)の午後は、…」）。
+    """
     whose = f"、{_teacher(practitioner_name)}の" if practitioner_name else ""
-    return f"{day_label}は{whose}{duration}分の空きがございません"
+    return f"{day_label}{'の' if scope else ''}{scope}は{whose}{duration}分の空きがございません"
 
 
-def _short_openings_note(openings: list[dict], *, day_label: str, practitioner_name: object, duration: int) -> str:
-    """言われた施術時間では取れないことと、何分なら取れるかの一文（分数・担当・日はコードが決める）。"""
+def _short_openings_note(
+    openings: list[dict], *, day_label: str, practitioner_name: object, duration: int, scope: str = ""
+) -> str:
+    """言われた施術時間では取れないことと、何分なら取れるかの一文（分数・担当・日・時間帯はコードが決める）。"""
     lengths = [int(opening["duration_minutes"]) for opening in openings]
-    head = f"{_short_openings_fact(day_label, practitioner_name, duration)}が、"
+    head = f"{_short_openings_fact(day_label, practitioner_name, duration, scope)}が、"
     return head + (f"{lengths[0]}分でしたらご案内できます。" if len(set(lengths)) == 1 else f"最大{lengths[0]}分でしたらご案内できます。")
 
 
@@ -9285,6 +9323,7 @@ async def _offer_short_openings(
     rest = [] if named else [{**other, "duration_minutes": other.get("duration_minutes") or duration} for other in others]
     label = _format_date_with_weekday_jp(target_date)
     whose = openings[0].get("practitioner_name") if practitioner_id else None
+    scope = _searched_hours(window)
     await _send_openings(
         db,
         user_id=user_id,
@@ -9297,8 +9336,11 @@ async def _offer_short_openings(
         duration=duration,
         candidates=[*openings, *rest][:_MAX_CHOICE_BUTTONS],
         min_duration=await _shortest_minutes(db, menu),
-        note=_short_openings_note(openings, day_label=label, practitioner_name=whose, duration=duration),
-        single_note=f"{_short_openings_fact(label, whose, duration)}。",
+        note=_short_openings_note(
+            openings, day_label=label, practitioner_name=whose, duration=duration, scope=scope
+        ),
+        single_note=f"{_short_openings_fact(label, whose, duration, scope)}。",
+        scope=scope,
         text=text,
         parsed_intent=parsed_intent,
         extra=extra,
@@ -9323,16 +9365,20 @@ async def _send_openings(
     single_note: str,
     text: str,
     parsed_intent: dict | None,
+    scope: str = "",
     extra: dict | None = None,
 ) -> None:
     """施術時間つきの空き枠を案内する。1つなら案内の文が確認（はい／いいえ）を兼ね（CD35）、複数なら選んでもらう。
 
     患者さんが言った施術時間（duration）は箱に残す。案内した分数を本人の希望にしない（R11・別の日になったら戻す・D19）。
+    scope は note の中の、探した時間帯の言葉。AI が言い回しを整えても残させる。
     """
     if len(candidates) == 1:
         plan = _fit_confirm_plan_for(candidates[0], min_duration, unavailable_note=single_note)
         before = [str((extra or {})[key]) for key in ("apology_note", "own_booking_note") if (extra or {}).get(key)]
         plan.facts[:0] = before
+        if scope:
+            plan.keep.append(scope)
         autopilot_log.note("plan", form="opening_confirm", plan=plan)
         await _confirm_single_slot(
             db,
@@ -9372,7 +9418,7 @@ async def _send_openings(
         candidates=candidates,
         text=text,
         parsed_intent=parsed_intent,
-        extra={**(extra or {}), "show_minutes": True, "fit_note": note},
+        extra={**(extra or {}), "show_minutes": True, "fit_note": note, "fit_scope": scope},
     )
 
 
@@ -9409,6 +9455,7 @@ async def _offer_longest_openings(
         return
     menu = await _resolve_menu(db, draft.get("menu_name"))
     longest_asked = shorten_offer.asks_longest(text)
+    scope = ""  # 時刻を言われたとき（「11時からだと最大何分」）の、答える範囲
     openings: list[dict] = []
     if await _is_first_visit(db, user_id, draft):
         _say_before_reply(_FIRST_VISIT_NOTE)
@@ -9427,6 +9474,10 @@ async def _offer_longest_openings(
             avoid_patient_id=patient.id,
         )
         at_asked = [opening for opening in found if opening.start_min == asked_start]
+        if asked_start is not None:
+            scope = _searched_hours((asked_start, None))
+            if at_asked:
+                scope = f"{asked_start // 60:02d}:{asked_start % 60:02d}〜"
         openings = [
             opening.to_candidate()
             for opening in (at_asked or [o for o in found if o.minutes == found[0].minutes])[:_MAX_CHOICE_BUTTONS]
@@ -9448,7 +9499,9 @@ async def _offer_longest_openings(
     minutes = int(openings[0]["duration_minutes"])
     label = _format_date_with_weekday_jp(target_date)
     whose = f"の{_teacher(openings[0].get('practitioner_name'))}" if practitioner_id else ""
-    note = f"{label}{whose}は、最大{minutes}分までお取りできます。"
+    # 「短くてもいい」で探すのは言われた施術時間まで。それが取れるなら、もっと長くも空いているかもしれず「最大」ではない
+    length = f"最大{minutes}分まで" if longest_asked or minutes < duration else f"{minutes}分で"
+    note = f"{label}{whose}は、{f'{scope}でしたら、' if scope else ''}{length}お取りできます。"
     await _send_openings(
         db,
         user_id=user_id,
@@ -9464,6 +9517,7 @@ async def _offer_longest_openings(
         min_duration=minutes,
         note=note,
         single_note=note,
+        scope=scope,
         text=text,
         parsed_intent=parsed_intent,
     )

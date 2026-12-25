@@ -14,7 +14,9 @@ from datetime import date, timedelta
 
 import pytest
 
+from app.api import line as line_api
 from app.services import confirmation, offered_slots, shorten_offer
+from app.services.reply_plan import plan_for
 from app.services.slot_scorer import build_longest_openings
 from tests.test_line_change_buttons_real_db import _get, _reserve
 from tests.test_line_change_cancel_real_db import _buttons, clinic
@@ -789,3 +791,138 @@ async def test_in_a_change_going_back_after_the_longest_answer_names_the_wanted_
     assert "20分" not in text and "14:40" not in text, text
     assert re.search(r"60分[^。]*ございません", text) or "別の日" in text, text
     assert _span(before) == _span(after)
+
+
+# ─── 「最大◯分」「◯分の空きがございません」は、探した範囲のとおりに言う ───
+
+
+@pytest.mark.asyncio
+async def test_a_short_wish_does_not_call_the_wanted_length_the_longest():
+    """終日空いている日の「短い時間でもいい」。言われていた60分で取れるだけで、「最大60分まで」ではない（もっと長くも取れる）。"""
+    async with clinic() as (sessions, ids):
+        uid, _patient_id, _menus = await _usual_tokita(sessions, ids)
+        await _say_and_accept_the_usual(sessions, uid, "明日の空きを教えてください", _new(None, day=DAY, practitioner=None))
+        sent, _ = await _say_at(
+            sessions, uid, _now(10, 16), "短い時間でもいいのでできませんか？",
+            {"intent": "new", "constraints": ["duration_flexible"]},
+        )
+
+    text = _text(sent)
+    assert "60分" in text and "時田" in text, text
+    assert "最大" not in text, text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "words, time_text, gaps, start, minutes, scope",
+    [
+        ("11時からだと最大何分ですか？", "11:00", [("09:30", "10:30"), ("11:00", "11:40")], "11:00", 40, "11:00〜でしたら、"),
+        ("14時からだと最大何分ですか？", "14:00", [("09:30", "10:30"), ("15:00", "15:30")], "15:00", 30, "14:00以降でしたら、"),
+    ],
+)
+async def test_how_long_from_a_time_says_from_when(words, time_text, gaps, start, minutes, scope):
+    """朝に60分の空きがある日の「11時からだと最大何分」。その日の最大が40分、とは言わない。"""
+    async with clinic() as (sessions, ids):
+        uid, _patient_id, _menus = await _usual_tokita(sessions, ids)
+        await _busy_tokita(sessions, ids, DAY, *gaps)
+        await _say_and_accept_the_usual(sessions, uid, "明日、60分でお願いします", _new(None, day=DAY, practitioner=None))
+        sent, _ = await _say_at(sessions, uid, _now(10, 16), words, {"intent": "question", "time": time_text})
+
+    text = _text(sent)
+    assert f"{start}〜" in text and f"最大{minutes}分" in text, text
+    assert re.search(rf"{re.escape(scope)}最大{minutes}分", text), text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "words, constraint, scope",
+    [
+        ("明日の午後、60分でお願いします", "window:12:00-24:00", "午後は"),
+        ("明日の13時以降で、60分お願いします", "after:13:00", "13:00以降は"),
+        ("明日の13時から17時の間で、60分お願いします", "window:13:00-17:00", "13:00〜17:00は"),
+    ],
+)
+async def test_no_opening_in_the_asked_hours_is_not_said_of_the_whole_day(words, constraint, scope):
+    """午前に60分の空きがある日の「午後に60分」。無いのは午後の60分で、その日の60分ではない。"""
+    async with clinic() as (sessions, ids):
+        uid, _patient_id, _menus = await _usual_tokita(sessions, ids)
+        await _busy_tokita(sessions, ids, DAY, ("09:30", "10:30"), ("14:40", "15:00"))
+        await _block(sessions, ids["ueda"], DAY, "09:00", "21:00")
+        sent = await _say_and_accept_the_usual(
+            sessions, uid, words, {**_new(None, day=DAY, practitioner=None), "constraints": [constraint]}
+        )
+
+    text = _text(sent)
+    assert "14:40〜" in text and "20分" in text, text
+    assert re.search(rf"{re.escape(scope)}[^。]*60分の空きがございません", text), text
+
+
+@pytest.mark.asyncio
+async def test_no_opening_in_the_asked_hours_is_not_said_of_the_whole_day_while_changing():
+    """変更でも同じ：「明後日の午後に変えたい」。午前には60分の空きがある。"""
+    async with clinic() as (sessions, ids):
+        uid, _patient_id, _own, _menus = await _ready(sessions, ids, day=DAY, start="10:00", minutes=60)
+        await _busy_tokita(sessions, ids, NEXT_DAY, ("09:30", "10:30"), ("14:40", "15:00"))
+        await _block(sessions, ids["ueda"], NEXT_DAY, "09:00", "21:00")
+        sent, _ = await _say_at(
+            sessions, uid, _now(10, 15), "明後日の午後に変えたいです", _change(NEXT_DAY, constraints=["window:12:00-24:00"])
+        )
+
+    text = _text(sent)
+    assert "14:40〜" in text and "20分" in text, text
+    assert re.search(r"午後は[^。]*60分の空きがございません", text), text
+
+
+@pytest.mark.asyncio
+async def test_looking_only_later_than_the_booking_is_not_said_of_the_whole_day():
+    """「もっと遅い時間に」。探したのは今の予約より後ろだけ。朝の60分の空きまで無いとは言わない。"""
+    async with clinic() as (sessions, ids):
+        uid, _patient_id, _own, _menus = await _ready(sessions, ids, day=DAY, start="11:00", minutes=60)
+        await _block(sessions, ids["tokita"], DAY, "12:00", "14:40")
+        await _block(sessions, ids["tokita"], DAY, "15:00", "21:00")
+        await _block(sessions, ids["ueda"], DAY, "09:00", "21:00")
+        sent, _ = await _say_at(
+            sessions, uid, _now(10, 15), "明日の予約、もっと遅い時間に変えたいです", {"intent": "change", "constraints": ["later"]}
+        )
+
+    text = _text(sent)
+    assert "12/23(水)は、" not in text, text
+    assert re.search(r"今のご予約より遅いお時間は[^。]*60分の空きがございません", text), text
+
+
+@pytest.mark.parametrize(
+    "window, outside_current, said",
+    [
+        ((None, None), False, ""),
+        ((0, 24 * 60), False, ""),
+        ((0, 12 * 60), False, "午前中"),
+        ((12 * 60, 24 * 60), False, "午後"),
+        ((18 * 60, 24 * 60), False, "18:00以降"),
+        ((None, 15 * 60 + 30), False, "15:30まで"),
+        ((13 * 60, 17 * 60), False, "13:00〜17:00"),
+        ((None, 659), True, "今のご予約より早いお時間"),
+        ((605, None), True, "今のご予約より遅いお時間"),
+        # 「もっと早く」の範囲（10:59まで）を覚えたまま別の日を言われたとき。言っていない時刻は書かない
+        ((None, 659), False, "ご希望のお時間帯"),
+    ],
+)
+def test_the_searched_hours_are_named_as_the_patient_said_them(window, outside_current, said):
+    assert line_api._searched_hours(window, outside_current=outside_current) == said
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_wording_that_drops_the_searched_hours_is_rejected(count):
+    """AI が言い回しを整えて「午後は」を落としたら、整える前の文を送る。"""
+    rows = [
+        {"date": DAY.isoformat(), "start": start, "duration_minutes": 20, "practitioner_name": "見本 時田", "label": f"12/23(水) {start}〜（担当: 見本 時田）"}
+        for start in ("14:40", "15:40")[:count]
+    ]
+    note = "12/23(水)の午後は、見本 時田先生の60分の空きがございませんが、20分でしたらご案内できます。"
+    if count == 1:
+        plan = line_api._fit_confirm_plan_for(rows[0], 20, unavailable_note=note)
+        plan.keep.append("午後")
+    else:
+        plan = plan_for("offer_alternatives", {"alternatives": rows, "show_minutes": True, "fit_note": note, "fit_scope": "午後"})
+    whole = plan.render()
+    assert plan.rejects(whole) is None
+    assert plan.rejects(whole.replace("12/23(水)の午後は", "12/23(水)は"))

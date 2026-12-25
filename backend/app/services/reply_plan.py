@@ -256,6 +256,9 @@ def _offer_plan(context: dict) -> ReplyPlan | None:
             facts.append(str(context[key]))
     own_booking = bool(context.get("own_booking_note"))
     keep.extend(str(term) for term in context.get("own_booking_keep") or [])
+    if context.get("fit_scope"):
+        # 「午後は」「14:00以降は」。落とすと、その日のどの時間にも空きが無いと読める
+        keep.append(str(context["fit_scope"]))
 
     # 希望の担当を出せていないなら、候補と同じ重みでその事実を先に置く。
     preferred = context.get("preferred_practitioner")
