@@ -11,12 +11,12 @@ LLMの動きそのものを見たいテストは、テスト内で鍵を差し�
 from __future__ import annotations
 
 import zlib
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
 from app.utils import holidays as jp_holidays
-from app.utils.datetime_jst import now_jst
+from app.utils.datetime_jst import JST
 
 
 def pytest_addoption(parser):
@@ -35,20 +35,31 @@ def pytest_collection_modifyitems(config, items):
     items[:] = mine
 
 
-@pytest.fixture(autouse=True)
-def _near_holidays_are_ordinary_days(request, monkeypatch):
-    """昨日から60日先までの祝日を、ふだんの日として扱う。
+# いま流しているテストの間だけ、祝日でもふだんの日として扱う日
+_ORDINARY_DAYS: set[date] = set()
+
+
+def days_from_today(offset: int) -> date:
+    """今日から offset 日あと。呼んだテストの間は、昨日から60日先までの祝日をふだんの日として扱う。
 
     祝日は休診なので、「6日後に予約する」のような今日から数えるテストが、流す日によって落ちる（2026-12-26 に、6日後が
-    元日に当たって8件が落ちた）。祝日の扱いそのものは tests/test_holidays.py が本物の祝日で確かめる。
+    元日に当たって8件が落ちた）。これを呼ばないテスト（固定の日付のテスト・祝日のテスト）は、本物の祝日のまま。
     """
-    if request.module.__name__.endswith("test_holidays"):
-        return
-    real, today = jp_holidays._jp_holidays, now_jst().date()
-    near = {today + timedelta(days=n) for n in range(-1, 61)}
+    today = datetime.now(JST).date()
+    _ORDINARY_DAYS.update(today + timedelta(days=n) for n in range(-1, 61))
+    return today + timedelta(days=offset)
+
+
+@pytest.fixture(autouse=True)
+def _ordinary_days_are_not_holidays(monkeypatch):
+    real = jp_holidays._jp_holidays
     monkeypatch.setattr(
-        jp_holidays, "_jp_holidays", lambda year: {day: name for day, name in real(year).items() if day not in near}
+        jp_holidays,
+        "_jp_holidays",
+        lambda year: {day: name for day, name in real(year).items() if day not in _ORDINARY_DAYS},
     )
+    yield
+    _ORDINARY_DAYS.clear()
 
 
 @pytest.fixture(autouse=True)
