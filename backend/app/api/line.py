@@ -656,6 +656,8 @@ _MAX_STATED_DURATION = 240
 
 # 施術時間を言っている言葉（「1時間」「一時間半」）。長さそのものは services/spoken_minutes.py が読む
 _DURATION_WORDS = re.compile(r"[0-9０-９一二三四五六七八九十半]\s*時間")
+# 変更の文で施術時間の長さを言った形。「四十分」「一時間」「半分」
+_LENGTH_IN_WORDS = re.compile(r"[0-9一二三四五六七八九十半]\s*(?:時間|分)")
 
 
 async def _conditions_stated_in(db: AsyncSession, text: str, parsed: dict | None) -> set[str]:
@@ -1031,8 +1033,9 @@ def _menu_hint_said(hint: str, text: str) -> bool:
     2文字以上つながって重なるか、「自費」「保険」の言葉がそのメニューの側と合うかで見る。
     AIは前回・いつもの メニューを文脈から入れてくることがある（10/20 の実機：「40分でお願いしたい」で
     マッスルセラピーが入った）。言葉の無いメニューは、本人が言ったことにしない。
+    「延長」は施術時間を延ばす言葉でもあるので、それだけでは「保険延長」を選んだことにしない（「予約を延長できますか」）。
     """
-    name = unicodedata.normalize("NFKC", hint or "")
+    name = unicodedata.normalize("NFKC", hint or "").replace("延長", "")
     body = unicodedata.normalize("NFKC", text or "")
     return any(name[i:i + 2] in body for i in range(len(name) - 1))
 
@@ -5694,6 +5697,8 @@ _SHORT_OPENINGS_KEY = "autopilot_short_openings_shown"
 _MAX_OPENINGS_TO_COMPARE = 50
 # 今日このあとすぐ（D16）の案内を出している印。あとから担当を名指しされたとき、D16 の案内だったときだけ D16 の形で取り直す
 _SHORTER_FIT_KEY = "autopilot_shorter_fit_today"
+# 「今日このあと」と言われて、プログラムが入れた最早の開始（本人の言った時刻ではない）。別の日になったら時刻ごと捨てる（D19）
+_EARLIEST_TIME_KEY = "autopilot_earliest_time_today"
 # 今日の条件として持ち、日が変わったら捨てるもの（CD49）。担当・メニュー・最初の施術時間は残す
 _TODAY_CONDITION_KEYS = (
     "time",
@@ -5704,6 +5709,7 @@ _TODAY_CONDITION_KEYS = (
     "autopilot_picked_slot",
     "autopilot_negotiation_failures",
     "autopilot_right_away",
+    _EARLIEST_TIME_KEY,
     _TODAY_DECLINED_KEY,
     _SHORTER_FIT_KEY,
     _ORIGINAL_MINUTES_KEY,
@@ -6607,6 +6613,10 @@ async def _offer_relative_or_period_change(
     current_min = current_start.hour * 60 + current_start.minute
     duration = said.effective_minutes or _reservation_minutes(reservation)
     direction = _relative_change_direction(text, parsed)
+    said_day = _parse_iso_date((parsed or {}).get("date")) if _day_said_in(text, parsed) else None
+    if said_day is not None and said_day != current_start.date():
+        # 「予約を明日に早めたい」。早いのは日のほうなので、今の予約の日の早い時間ではなく、言われた日の空きを出す
+        direction = None
     desired_min = None
     if direction:
         target_date = current_start.date()
@@ -6645,6 +6655,7 @@ async def _offer_relative_or_period_change(
         window_start_min=window[0],
         window_end_min=window[1],
         desired_min=desired_min,
+        outside_current=direction is not None,
     ):
         return True
     await _ask_change_item(db, user_id=user_id, reply_token=reply_token, reservation=reservation, lead=lead)
@@ -6936,14 +6947,15 @@ def _wishes_treatment_minutes(text: str) -> bool:
 def _stated_change_minutes(text: str, parsed: dict | None) -> int | None:
     """変更の文で本人が言った施術時間。
 
-    AIの読み取りは、文に「分」「時間」が無ければ使わない（会話の流れから補った分数を本人の希望にしない）。
+    AIの読み取りは、文に「一時間」「半分」のような長さの言葉があるときだけ使う（会話の流れから補った分数を本人の
+    希望にしない）。「施術時間を変えたい」「空いてる時間あるか」の「時間」は、長さを言ったのではない。
     """
     text = _without_refused_shift(text)
     minutes = _extract_duration_minutes(text)
     if minutes:
         return minutes
     raw = (parsed or {}).get("duration_minutes")
-    if raw and re.search(r"分|時間", text or ""):
+    if raw and _LENGTH_IN_WORDS.search(unicodedata.normalize("NFKC", text or "")):
         try:
             return int(raw)
         except (TypeError, ValueError):
@@ -8177,11 +8189,14 @@ async def _offer_change_short_openings(
     window: tuple[int | None, int | None] = (None, None),
     lead_note: str | None = None,
     wanted: dict | None = None,
+    outside_current: bool = False,
 ) -> bool:
     """変更先の日に、希望の担当の、言われた施術時間の枠が無いとき、いちばん長く取れる空き枠を先頭に案内する（正解 D21）。
 
     others は、同じ日の別の担当の枠（言われた施術時間のまま）。担当を名指しされていれば混ぜない（CD48）。
     今の予約と同じ日・同じ担当で長くしたいときは、今より長く取れる枠だけを案内する。
+    outside_current は「もっと早く／遅く」のとき。今の予約の時間の中に収まる枠（10:00〜11:00 の予約に 10:00〜10:55）は、
+    短くなるだけで早くも遅くもならないので外す（正解 F12）。
     """
     preferred_id = practitioner_id or reservation.practitioner_id
     if any(row.get("practitioner_id") == preferred_id for row in others):
@@ -8212,6 +8227,10 @@ async def _offer_change_short_openings(
     )
     if same_place and duration > now_minutes:
         openings = [row for row in openings if int(row["duration_minutes"]) > now_minutes]
+    if same_place and outside_current:
+        begins = reservation.start_time.astimezone(JST).strftime("%H:%M")
+        ends = reservation.end_time.astimezone(JST).strftime("%H:%M")
+        openings = [row for row in openings if row["start"] < begins or row["end"] > ends]
     if not openings:
         return False
     openings = openings[: _MAX_CHOICE_BUTTONS if named or not others else _MAX_CHOICE_BUTTONS - 1]
@@ -8237,8 +8256,55 @@ async def _offer_change_short_openings(
     return True
 
 
-# 「延長できる？」：開始は今のまま、施術時間だけを長くしたい（「保険延長」はメニューの名前なので除く）
-_WANTS_TO_EXTEND = re.compile(r"(?<!保険)延長|(?:時間|施術)を?(?:延ば|伸ば|のば)")
+# 「延長できる？」「施術時間って延ばせる？」：開始は今のまま、施術時間だけを長くしたい
+_WANTS_TO_EXTEND = re.compile(r"延長|(?:時間|施術)(?:を|も|は|って|の方を)?(?:もう少し|もうちょっと|少し|ちょっと)?(?:延ば|伸ば|のば)")
+# 今ある予約の長さの話ではない「延長」：メニューの名前・院の診療時間・料金・延長しない
+_EXTENDS_SOMETHING_ELSE = re.compile(
+    r"保険延長|(?:診療|営業|受付|受け付け)時間[^。、？?]{0,3}?(?:延長|延ば|伸ば|のば)"
+    r"|延長(?:の?(?:料|代|費用)|(?:は|を)?(?:し?ない|しなく|しません|せず|なし|不要))|(?:延ば|伸ば|のば)さ(?:な|ず)"
+)
+
+
+def _extends_own_booking(text: str) -> bool:
+    """予約の施術時間を長くしたい言い方か（「明日の予約、延長できますか」「施術時間って延ばせる？」）。"""
+    body = _joined_text(text)
+    return bool(_WANTS_TO_EXTEND.search(_EXTENDS_SOMETHING_ELSE.sub("", body)))
+
+
+# 「予約の施術時間を変更したい」：何分にするかは言っていないが、変えたいのは施術時間だけ
+_CHANGES_LENGTH = re.compile(r"施術の?時間(?:だけ)?(?:を|の|も|は)?(?:だけ)?(?:変更|変え|かえ)")
+_KEEPS_LENGTH = re.compile(r"施術の?時間(?:を|は|も)?(?:そのまま|(?:変更し|変え|かえ)(?:ず|ない|なく))")
+_CHANGES_MORE_THAN_LENGTH = re.compile(r"日時|日にち|日程|日付|時刻|担当|先生|施術者|メニュー|\d\s*(?:分|時)")
+
+
+def _wants_another_length(text: str) -> bool:
+    """施術時間だけを変えたいと言っていて、何分かをまだ言っていないか。"""
+    body = _joined_text(text)
+    return bool(
+        _CHANGES_LENGTH.search(body) and not _KEEPS_LENGTH.search(body) and not _CHANGES_MORE_THAN_LENGTH.search(body)
+    )
+
+
+async def _ask_change_minutes(
+    db: AsyncSession, *, user_id: str, reply_token: str | None, reservation: Reservation, contents: dict
+) -> bool:
+    """「施術時間を変更したい」に、何分にするかを聞く（正解 F7 の［施術時間を変更したい］を押したときと同じ）。聞いたら True。
+
+    施術時間が決まっているメニューは False（どこを変えるかを聞く、今までの流れに任せる）。
+    """
+    menu = await _menu_after_change(db, reservation, contents["menu_change"])
+    if menu is not None and not menu.is_duration_variable:
+        return False
+    await merge_user_draft(
+        db,
+        user_id,
+        {"autopilot_change_reservation_id": reservation.id, _CHANGE_ASKED_KEY: "duration"},
+        drop=_CHANGE_PENDING_KEYS,
+    )
+    await set_user_mode(db, user_id, "autopilot_change_datetime")
+    if reply_token:
+        await reply_to_line(reply_token, await _polished_from_plan(_change_duration_question_plan()))
+    return True
 
 
 async def _answer_longest_for_change(
@@ -8265,7 +8331,7 @@ async def _answer_longest_for_change(
         return False
     current = reservation.start_time.astimezone(JST)
     now_minutes = _reservation_minutes(reservation)
-    extends = bool(_WANTS_TO_EXTEND.search(text or ""))
+    extends = _extends_own_booking(text)
     offered = _offered_day(draft)
     said_day = _parse_iso_date((parsed or {}).get("date")) if _day_said_in(text, parsed) else None
     talked = [draft.get(_CHANGE_ASKED_DAY_KEY), offered, (wanted or {}).get("date")]
@@ -8364,11 +8430,12 @@ async def _offer_change_day(
     window_start_min: int | None = None,
     window_end_min: int | None = None,
     desired_min: int | None = None,
+    outside_current: bool = False,
 ) -> bool:
     """日だけ言われた変更。その日の空きを、今の担当の枠を先頭にして候補にする（正解 D2・F2）。
 
-    時間帯（「午後」・今より早い／遅い）を言われたら、その中の枠だけ（正解 F12）。desired_min は候補を並べ始める時刻
-    （言わなければ時間帯の初め）。preferred_practitioner_id は頼まれた担当だけを渡す。渡されたら、その担当の枠だけ（CD48）。
+    時間帯（「午後」・今より早い／遅い）を言われたら、その中の枠だけ（正解 F12）。outside_current は「もっと早く／遅く」のとき
+    （_offer_change_short_openings へ渡す）。desired_min は候補を並べ始める時刻（言わなければ時間帯の初め）。preferred_practitioner_id は頼まれた担当だけを渡す。渡されたら、その担当の枠だけ（CD48）。
     """
     await _remember_change_contents(
         db,
@@ -8425,6 +8492,7 @@ async def _offer_change_day(
         text=patient_message,
         menu_change=menu_change,
         window=(window_start_min, window_end_min),
+        outside_current=outside_current,
     ):
         return True
     if not candidates:
@@ -9338,7 +9406,7 @@ async def _offer_longest_openings(
         parsed_intent=parsed_intent,
         request_id=request_id,
     ):
-        return True
+        return
     menu = await _resolve_menu(db, draft.get("menu_name"))
     longest_asked = shorten_offer.asks_longest(text)
     openings: list[dict] = []
@@ -9376,7 +9444,7 @@ async def _offer_longest_openings(
             text=text,
             parsed_intent=parsed_intent,
         )
-        return True
+        return
     minutes = int(openings[0]["duration_minutes"])
     label = _format_date_with_weekday_jp(target_date)
     whose = f"の{_teacher(openings[0].get('practitioner_name'))}" if practitioner_id else ""
@@ -10002,6 +10070,15 @@ async def _merge_autopilot_slots(
     if undecided_away_from(parsed, previous.get("date")):
         # 「やっぱり来月で」：前に話していた日には戻さない。何日かを聞く（D20）
         drop.append("date")
+    put_by_code = previous.get(_EARLIEST_TIME_KEY)
+    if put_by_code and _mentions_clock_time(text):
+        drop.append(_EARLIEST_TIME_KEY)  # ここからは、本人が言った時刻
+    elif put_by_code and update["date"] and update["date"] != previous.get("date"):
+        # 「今日このあと」→「やっぱり明日にして」。今日の最早の開始は本人の言った時刻ではないので、明日の希望にしない
+        drop.append(_EARLIEST_TIME_KEY)
+        if put_by_code == previous.get("time"):
+            drop.append("time")
+            update["time"] = None
     # 時間帯だけを言われたら覚えておく。時刻を言われたら忘れる（正解 D3・D10）
     period = _VAGUE_TIME_PERIOD.search(text or "")
     if _mentions_clock_time(text):
@@ -13051,10 +13128,12 @@ async def _reoffer_autopilot_candidates(
             )
             return True
 
+    same_day = [candidate for candidate in candidates if str(candidate.get("date")) == target_date.isoformat()]
     if (
         not flex_fit
         and not (merged_filters.earlier or merged_filters.later)
-        and all(str(candidate.get("date")) == target_date.isoformat() for candidate in candidates)
+        # 別の日の枠しか見つからないときも、話している日の短い空きを先に案内する。その日を外してほしいと言われたときは除く
+        and merged_filters.allows_date(target_date)
         and await _offer_short_openings(
             db,
             user_id=user_id,
@@ -13064,7 +13143,7 @@ async def _reoffer_autopilot_candidates(
             draft=draft,
             target_date=target_date,
             duration=search_duration,
-            others=candidates,
+            others=same_day,
             text=text,
             parsed_intent=parsed_intent,
             window=(merged_filters.window_start_min, merged_filters.window_end_min),
@@ -13730,14 +13809,11 @@ async def _handle_attendance_followup(
         await _start_change_from_entry(db, user_id=user_id, reply_token=reply_token, reservations=upcoming)
         return True
     if wants_change and pending.get("kind") == "draft":
+        if _mentions_explicit_date(text) or _mentions_clock_time(text):
+            return False  # 「やっぱり明日にして」。言われた日時で、作っている予約の言い直しとして探す（Q41）
         await set_user_mode(db, user_id, "waiting_datetime", context.get("request_id"))
         if reply_token:
-            await reply_to_line(
-                reply_token,
-                await _compose_autopilot_reply(
-                    "ask_datetime", {"patient_name": patient.name, "patient_message": text}, parsed_intent
-                ),
-            )
+            await reply_to_line(reply_token, await _polished_from_plan(_change_datetime_question_plan()))
         return True
     return False
 
@@ -15330,15 +15406,22 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                 current_mode == "autopilot_slot_confirm"
                 and str((prev_draft.get("autopilot_picked_slot") or {}).get("practitioner_id")) == str(requested.id)
             )
-        elif requested and not _practitioner_is_named(prev_draft):
+        elif requested and (
+            not _practitioner_is_named(prev_draft) or requested.id != prev_draft.get("practitioner_id")
+        ):
             # いつもの担当・案内で出ていた担当と同じ人を、あらためて名指しされた（「時田先生で」「院長先生がいいです」）。
             # 担当は変わらないが、ここから指名になる。案内に別の担当（上田など）が並んでいたら取り下げる（正解 D8・CD48）。
-            # 確認（はい／いいえ）の途中は、確認している枠がその担当なので、並べ直さない
+            # 確認（はい／いいえ）の途中は、確認している枠がその担当なので、並べ直さない。
+            # 前に別の人を名指ししていて、箱が上で新しい担当に書き換わったあとも、ここで受ける（比べる相手は、書き換わる前の箱）
             merged = await merge_user_draft(
                 db, user_id, {"assumed_practitioner": False, "practitioner_named": True}
             )
             # 名指しと一緒に時刻・日を言われたとき（「上田先生で15時で」）は、探し直さず、言われた時刻を確かめる今までの流れに任せる
-            practitioner_changed = current_mode == "adjusting" and not (
+            picked = (prev_draft.get("autopilot_picked_slot") or {}).get("practitioner_id")
+            another_than_picked = (
+                current_mode == "autopilot_slot_confirm" and picked is not None and str(picked) != str(requested.id)
+            )
+            practitioner_changed = (current_mode == "adjusting" or another_than_picked) and not (
                 _mentions_clock_time(text) or _mentions_explicit_date(text) or (parsed_intent or {}).get("time")
             )
 
@@ -15369,7 +15452,14 @@ async def _handle_text_message(event: dict, db: AsyncSession):
     parsed_intent = _with_the_time_named_beside_a_direction(text, parsed_intent, current_mode)
     negotiation_filters = build_slot_filters(parsed_intent.get("constraints"))
     if (
-        current_mode in {"adjusting", "waiting_datetime", "autopilot_booking_confirm", "autopilot_slot_confirm"}
+        current_mode
+        in {
+            "adjusting",
+            "waiting_datetime",
+            "autopilot_confirm_usual",
+            "autopilot_booking_confirm",
+            "autopilot_slot_confirm",
+        }
         and shorten_offer.asks_longest(text)
         and parsed_intent.get("intent") not in {"cancel", "change"}
         and not _has_cancellation_intent(text)
@@ -16714,7 +16804,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             and not _has_cancellation_intent(text)
             and (
                 shorten_offer.asks_longest(text)
-                or _WANTS_TO_EXTEND.search(text or "")
+                or _extends_own_booking(text)
                 or (
                     prev_draft.get(_CHANGE_ASKED_KEY) == "duration"
                     and wanted is None
@@ -16787,6 +16877,10 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             ):
                 return
             asked = prev_draft.get(_CHANGE_ASKED_KEY)
+            if _wants_another_length(text) and await _ask_change_minutes(
+                db, user_id=user_id, reply_token=reply_token, reservation=reservation, contents=contents
+            ):
+                return
             if asked == "duration":
                 if reply_token:
                     await reply_to_line(reply_token, await _polished_from_plan(_change_duration_question_plan()))
@@ -17696,6 +17790,30 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             stated_minutes=stated_minutes,
         )
         contents = await _change_contents(db, said)
+        # 「明日の予約、延長できますか」「何分まで取れますか」には、空きから答える（正解 D22）。
+        # 「予約の施術時間を変更したいです」には、何分にするかを聞く（どこを変えるかは、もう言っている）
+        booked_day = reservation.start_time.astimezone(JST).date().isoformat()
+        if not stated_minutes and not desired_time and not shorten_offer.is_price_topic(text):
+            if (shorten_offer.asks_longest(text) or _extends_own_booking(text)) and await _answer_longest_for_change(
+                db,
+                user_id=user_id,
+                reply_token=reply_token,
+                reservation=reservation,
+                draft=prev_draft,
+                contents=contents,
+                wanted=None,
+                text=text,
+                parsed=parsed_change,
+            ):
+                return
+            if (
+                _wants_another_length(text)
+                and desired_date in (None, booked_day)
+                and await _ask_change_minutes(
+                    db, user_id=user_id, reply_token=reply_token, reservation=reservation, contents=contents
+                )
+            ):
+                return
         if await _offer_relative_or_period_change(
             db,
             user_id=user_id,
@@ -17826,6 +17944,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                 {
                     "date": today.isoformat(),
                     "time": f"{earliest // 60:02d}:{earliest % 60:02d}",
+                    _EARLIEST_TIME_KEY: f"{earliest // 60:02d}:{earliest % 60:02d}",
                     "autopilot_right_away": True,
                 },
                 user_state.get("request_id"),
@@ -19114,6 +19233,9 @@ async def _read_wish_outside_talk(
     if intent == "cancel" or _asks_to_cancel(text, parsed) or _has_cancellation_intent(text):
         return {}
     new_words = _says_new_booking(text)
+    if not new_words and _extends_own_booking(text) and not shorten_offer.is_price_topic(text):
+        # 「明日の予約、延長できますか」。延ばせるのは今ある予約だけ。AI が質問・新しい予約と読んでも変更として受ける（D22）
+        return {"intent": "change"}
     # 変更の言葉がある
     if _asks_to_move_or_resize(text):
         # ずらす・半分・もっと早く は、今ある予約があって言えること。AI が新しい予約と読んでも変更として受ける（A17・A19・A27）
