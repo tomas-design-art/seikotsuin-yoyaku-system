@@ -6,9 +6,9 @@ const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://localhost:80
 export default defineConfig({
   plugins: [react()],
   server: {
-    host: '0.0.0.0',
+    // 待ち受けは既定（このPCだけ）のままにする。Docker では frontend/Dockerfile が --host を付け、
+    // 公開先は docker-compose.yml の ports で絞る。
     port: 5173,
-    allowedHosts: true,
     proxy: {
       '/api/sse': {
         target: apiProxyTarget,
@@ -36,8 +36,5 @@ export default defineConfig({
         },
       },
     },
-  },
-  preview: {
-    allowedHosts: true,
   },
 })

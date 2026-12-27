@@ -35,7 +35,8 @@ services:
   frontend:
     build: ./frontend
     ports:
-      - "5173:5173"
+      # 開発サーバーは、このPCからだけ開けるようにする
+      - "127.0.0.1:5173:5173"
     environment:
       VITE_API_PROXY_TARGET: http://backend:8000
     depends_on:
