@@ -92,7 +92,10 @@ async def test_after_unlinking_the_new_line_can_be_registered_as_the_same_patien
 @pytest.mark.parametrize("way", ["words", "old_yes", "old_choice"])
 @pytest.mark.asyncio
 async def test_the_unlinked_line_cannot_touch_the_reservation(way, rollout):
-    """取消の確認の途中で外す。文・前の［はい］・前の予約のボタンのどれにも、何もしない（登録の無い人と同じ・A8）。"""
+    """取消の確認の途中で外す。前の［はい］・前の予約のボタンには何もしない（A8）。
+
+    「キャンセルしたいです」の文は、登録の無い人と同じく本人確認から始まる（A14）。前の予約のことは言わない。
+    """
     async with clinic() as (sessions, ids):
         uid = f"U-{uuid4().hex}"
         patient_id = await _registered(sessions, uid)
@@ -113,7 +116,11 @@ async def test_the_unlinked_line_cannot_touch_the_reservation(way, rollout):
         notices = await _rows(sessions, NotificationLog)
 
     assert states == [], "外した LINE の会話が残っている"
-    assert world.calls == []
+    if way == "words":
+        assert "お名前" in world.text and "電話番号" in world.text, world.text
+        assert _stamp(_day(9), "13:00") not in world.text and "13:00" not in world.text, world.text
+    else:
+        assert world.calls == []
     assert reservation.status == "CONFIRMED"
     assert notices == []
 

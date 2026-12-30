@@ -35,6 +35,9 @@ const ACTION_LABELS: Record<string, string> = {
     UNLINK_LINE: 'LINEの連携を外した',
     NOTIFY_BY_LINE: 'LINEで予約を知らせた',
     NOTIFY_BY_LINE_FAILED: 'LINEで予約を知らせられなかった',
+    REMIND_BY_LINE: 'LINEで前日のリマインドを送った',
+    LINE_REMINDER_ON: '前日のリマインドを送る設定にした',
+    LINE_REMINDER_OFF: '前日のリマインドを送らない設定にした',
 };
 
 function actionLabel(action: string): string {

@@ -304,7 +304,8 @@ async def test_a_picture_after_the_conversation_expired_does_not_bring_the_old_q
 
 
 @pytest.mark.asyncio
-async def test_a_picture_after_the_identity_check_expired_leaves_the_next_text_to_start_over():
+async def test_a_picture_after_the_identity_check_expired_is_left_to_the_staff():
+    """前の日に本人確認をやめた人の画像には何もしない（A8）。次に氏名と電話番号が届けば、はじめからやり直す（A14）。"""
     async with clinic() as (sessions, _ids):
         uid = f"U-{uuid4().hex}"
         await say(sessions, uid, line.AUTOPILOT_SETUP_KEYWORD)
@@ -312,8 +313,8 @@ async def test_a_picture_after_the_identity_check_expired_leaves_the_next_text_t
         out = await _receive(sessions, [_event(uid, "image")])
         told, _ = await say(sessions, uid, "見本 花子 090-0000-0000")
 
-    assert len(_all(out)) == 1 and PLEASE_WRITE in _text(_all(out)), out
-    assert "最初からやり直します" in _text(told), told
+    assert _all(out) == [], out
+    assert "ご本人の確認をはじめから" in _text(told), told
 
 
 @pytest.mark.asyncio

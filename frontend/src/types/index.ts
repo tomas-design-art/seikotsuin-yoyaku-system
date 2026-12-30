@@ -31,6 +31,8 @@ export interface Patient {
   line_linked: boolean;
   /** スタッフが自動の返事を止めているか */
   line_autopilot_stopped: boolean;
+  /** 予約の前の日の LINE リマインドを送るか */
+  line_reminder_enabled: boolean;
   notes: string | null;
   is_active: boolean;
   default_menu_id: number | null;

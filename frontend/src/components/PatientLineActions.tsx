@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { AxiosResponse } from 'axios';
 import type { Patient } from '../types';
-import { stopLineAutopilot, resumeLineAutopilot, unlinkLine } from '../api/client';
+import { stopLineAutopilot, resumeLineAutopilot, setLineReminder, unlinkLine } from '../api/client';
 import { extractErrorMessage } from '../utils/errorUtils';
 
 /** LINE の操作を出す人。止めたまま連携を外した人にも［動かす］を出す（止めは患者さんに付き、外しても残るため） */
@@ -12,7 +12,7 @@ interface PatientLineActionsProps {
   onChanged: (patient: Patient) => void;
 }
 
-/** 患者さんごとの LINE の操作：自動の返事を止める・動かす、連携を外す */
+/** 患者さんごとの LINE の操作：前日のリマインドを送るか、自動の返事を止める・動かす、連携を外す */
 export default function PatientLineActions({ patient, onChanged }: PatientLineActionsProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -45,6 +45,21 @@ export default function PatientLineActions({ patient, onChanged }: PatientLineAc
       <span className="text-xs text-gray-500">LINE</span>
       {stopped && (
         <span className="px-2 py-0.5 rounded bg-red-100 text-red-700 text-xs font-medium">自動の返事を停止中</span>
+      )}
+      {!stopped && (
+        <label className="flex items-center gap-1.5 px-2 py-1.5 text-xs cursor-pointer">
+          <input
+            type="checkbox"
+            className="w-4 h-4"
+            checked={patient.line_reminder_enabled}
+            disabled={busy}
+            onChange={(e) => {
+              const enabled = e.target.checked;
+              run((id) => setLineReminder(id, enabled));
+            }}
+          />
+          予約の前日にリマインドを送る
+        </label>
       )}
       <button
         type="button"

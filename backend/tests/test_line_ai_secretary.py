@@ -764,13 +764,14 @@ async def test_create_reservation_reuses_existing_line_event_before_side_effects
 
 @pytest.mark.asyncio
 async def test_autopilot_silently_closes_final_thanks_after_completed_booking():
+    """知っている言葉だけのお礼は、AI に読ませずに黙る（test_line_chimes_in_real_db.py）。ここは、AI が「返事は要らない」と読む文。"""
     from app.api.line import _handle_text_message
 
     patient = SimpleNamespace(id=7, name="時田信", line_autopilot_enabled=True)
     event = {
         "replyToken": "reply-token",
         "source": {"userId": "U-autopilot-close"},
-        "message": {"type": "text", "text": "ありがとうございます。よろしくお願いします"},
+        "message": {"type": "text", "text": "おかげさまで予定が立てやすくなりました"},
     }
     state = {
         "mode": "idle",

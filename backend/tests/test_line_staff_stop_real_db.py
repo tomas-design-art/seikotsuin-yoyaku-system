@@ -321,13 +321,16 @@ async def test_stopping_works_at_once_even_while_a_message_is_being_answered():
 # ─── すでに受け取って処理待ちの1通は、処理する時点の状態で決める ───
 
 
-@pytest.mark.parametrize("button", [STOP, "line-unlink"])
+@pytest.mark.parametrize(
+    "button, text",
+    [(STOP, "明日の10時に予約したいです"), (STOP, "ありがとうございました"), ("line-unlink", "ありがとうございました")],
+)
 @pytest.mark.asyncio
-async def test_a_message_waiting_in_the_inbox_is_dropped_when_the_staff_acts_before_it_is_handled(button):
+async def test_a_message_waiting_in_the_inbox_is_dropped_when_the_staff_acts_before_it_is_handled(button, text):
     async with clinic() as (sessions, _ids):
         uid, patient_id = await _patient(sessions)
         async with outside_world(sessions, "autopilot"):
-            await _webhook(sessions, event(uid, "text", "明日の10時に予約したいです"))
+            await _webhook(sessions, event(uid, "text", text))
             waiting = [record.status for record in await _rows(sessions, LineWebhookEvent)]
         await press(sessions, patient_id, button)
         async with outside_world(sessions, "autopilot") as world:
@@ -337,6 +340,21 @@ async def test_a_message_waiting_in_the_inbox_is_dropped_when_the_staff_acts_bef
     assert waiting == ["pending"]
     assert world.calls == [] and world.parsed == 0
     assert [record.status for record in inbox] == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_a_booking_wish_waiting_in_the_inbox_after_the_unlink_starts_the_identity_check():
+    """連携を外した人は、つながっていない人と同じ。予約の話なら本人確認から始める（A13・A14）。前の患者さんとして扱わない。"""
+    async with clinic() as (sessions, _ids):
+        uid, patient_id = await _patient(sessions)
+        async with outside_world(sessions, "autopilot"):
+            await _webhook(sessions, event(uid, "text", "明日の10時に予約したいです"))
+        await press(sessions, patient_id, "line-unlink")
+        async with outside_world(sessions, "autopilot") as world:
+            await line.process_pending_line_events()
+
+    assert "お名前" in world.text and "電話番号" in world.text
+    assert world.parsed == 0
 
 
 @pytest.mark.asyncio

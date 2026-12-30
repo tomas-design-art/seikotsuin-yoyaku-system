@@ -267,11 +267,15 @@ async def test_a_stopped_patient_does_not_get_a_second_row_that_answers(way, unl
             await press(sessions, patient_id, "line-unlink")
         reply = await _talk(sessions, second, *WAYS_TO_NEW[way])
         links = await _links(sessions)
-        later, _ = await say(sessions, second, "明日の10時に予約したいです", {"intent": "new"})
+        thanks, _ = await say(sessions, second, "ありがとうございました", {"intent": "greeting"})
+        later, parsed = await say(sessions, second, "明日の10時に予約したいです", {"intent": "new"})
+        links_later = await _links(sessions)
 
     assert links == [(patient_id, None, False) if unlinked else (patient_id, first, True)], reply
     assert CALL_US in reply
-    assert later == [], "つながっていない人には何もしない（A8）"
+    assert thanks == [], "つながっていない人の、予約の話でない1通には何もしない（A8）"
+    assert "お名前" in later[0]["text"] and not parsed, "予約の話なら、もう一度はじめから本人確認をする（A14）"
+    assert links_later == links
 
 
 @pytest.mark.asyncio

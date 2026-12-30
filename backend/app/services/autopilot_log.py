@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, is_dataclass
@@ -128,17 +129,19 @@ async def recording(
     event: dict,
     db,
     *,
-    setup_modes: frozenset[str] | set[str] = frozenset(),
-    setup_keyword: str | None = None,
+    in_setup: Callable[[str | None, str | None], Awaitable[bool]] | None = None,
 ):
-    """1通の処理を囲み、autopilot の人（と登録の途中の人）の分だけ記録する。"""
+    """1通の処理を囲み、autopilot の人（と登録の途中・始まりの1通）の分だけ記録する。
+
+    in_setup は「文字の1通（文字でなければ None）と今の会話の種類を受けて、本人確認の1通か」を答える関数（line.py の受け口と同じ判定）。
+    """
     if not ENABLED:
         yield
         return
 
     turn: _Turn | None = None
     try:
-        turn = await _begin(event, db, setup_modes, setup_keyword)
+        turn = await _begin(event, db, in_setup)
     except Exception:
         logger.warning("autopilot log: could not read the state before handling", exc_info=True)
     if turn is None:
@@ -157,7 +160,7 @@ async def recording(
         await _finish(turn, db, error)
 
 
-async def _begin(event: dict, db, setup_modes, setup_keyword: str | None) -> _Turn | None:
+async def _begin(event: dict, db, in_setup) -> _Turn | None:
     from sqlalchemy import select
 
     from app.models.line_user_state import LineUserState
@@ -186,9 +189,7 @@ async def _begin(event: dict, db, setup_modes, setup_keyword: str | None) -> _Tu
         ).first()
         mode = state.current_step if state else None
         on_autopilot = any(enabled for _, enabled in patients)
-        # 合言葉は、それだけを送ったときだけ本人確認の始まり（line.py の受け口と同じ判定。正解 A8）
-        in_setup = mode in setup_modes or bool(setup_keyword and received and received.strip() == setup_keyword)
-        if not on_autopilot and not in_setup:
+        if not on_autopilot and not (in_setup and await in_setup(received if event_type == "text" else None, mode)):
             return None
         patient_ids = [patient_id for patient_id, _ in patients]
         reservations = await _reservations(db, patient_ids)

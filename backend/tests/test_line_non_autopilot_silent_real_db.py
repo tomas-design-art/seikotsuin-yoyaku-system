@@ -11,6 +11,10 @@ SHADOW_MODE を false にするだけだと、自動予約でない人が古い�
 「何もしない」＝返信しない・AIを呼ばない・LINEのプロフィールも取りに行かない・会話の状態を作らない・
 シャドーの記録も、自動予約の記録も、通知も作らない。処理が例外で止まったときの謝罪も送らない。
 自動予約の人と、合言葉で本人確認を始めた人（登録の途中の人を含む）だけが、これまでどおり返事を受ける。
+
+2027-01-01 からは、予約の話をした人にも、合言葉なしで本人確認を始める（正解 A14。test_line_open_to_all_real_db.py）。
+ここで固定するのは、それ以外の1通には今までどおり何もしないことと、入口を合言葉だけに戻したとき
+（LINE_AUTOPILOT_OPEN_TO_ALL=false）に、予約の話にも何もしないこと。
 """
 from __future__ import annotations
 
@@ -34,7 +38,7 @@ from app.services import autopilot_log
 from tests.test_line_change_cancel_real_db import _patient, _set_state, _state, clinic
 
 
-async def _deliver(sessions, event: dict, *, autopilot_switch: bool = True) -> dict:
+async def _deliver(sessions, event: dict, *, autopilot_switch: bool = True, open_to_all: bool = True) -> dict:
     """1件のイベントを処理し、外へ出たもの（HTTP・AIの読み取り）を全部記録して返す。"""
     calls: list[str] = []
     sent: list[dict] = []
@@ -54,6 +58,7 @@ async def _deliver(sessions, event: dict, *, autopilot_switch: bool = True) -> d
     })
     with ExitStack() as stack:
         stack.enter_context(patch("app.api.line.settings.line_autopilot_enabled", autopilot_switch))
+        stack.enter_context(patch("app.api.line.settings.line_autopilot_open_to_all", open_to_all))
         stack.enter_context(patch("app.services.line_reply.settings.line_channel_access_token", "test-token"))
         stack.enter_context(patch("app.services.line_reply.settings.gemini_api_key", "test-key"))
         stack.enter_context(patch("httpx.AsyncClient.post", new=fake_post))
@@ -118,20 +123,29 @@ def recording_on(monkeypatch):
 # ─── 自動予約の人以外 ───
 
 
+# 予約の話でない1通と、入口を合言葉だけに戻したときの予約の話
+SILENT = pytest.mark.parametrize("text, open_to_all", [
+    ("ありがとうございました", True), ("駐車場はありますか？", True), ("すみません、10分遅れます", True),
+    ("明日の10時に予約したいです", False), ("来週の火曜日は空いてますか？", False), ("予約/変更", False),
+])
+
+
+@SILENT
 @pytest.mark.asyncio
-async def test_someone_not_on_the_system_gets_nothing(recording_on):
-    """予約システムに紐づいていない人の「予約したい」：返信もAIも記録も通知も無い。"""
+async def test_someone_not_on_the_system_gets_nothing(recording_on, text, open_to_all):
+    """予約システムに紐づいていない人：返信もAIも記録も通知も無い。"""
     async with clinic() as (sessions, _ids):
         recording_on(sessions)
         uid = f"U-{uuid4().hex}"
-        result = await _deliver(sessions, _text_event(uid, "明日の10時に予約したいです"))
+        result = await _deliver(sessions, _text_event(uid, text), open_to_all=open_to_all)
         left = await _left_behind(sessions, uid)
 
     _assert_nothing_happened(result, left)
 
 
+@SILENT
 @pytest.mark.asyncio
-async def test_a_patient_without_autopilot_gets_nothing(recording_on):
+async def test_a_patient_without_autopilot_gets_nothing(recording_on, text, open_to_all):
     """予約システムに紐づいていても、自動予約を有効にしていない人には何もしない（スタッフが手で返す）。"""
     async with clinic() as (sessions, _ids):
         recording_on(sessions)
@@ -140,7 +154,7 @@ async def test_a_patient_without_autopilot_gets_nothing(recording_on):
             db.add(Patient(name="記録 花子", line_id=uid, line_autopilot_enabled=False))
             await db.commit()
 
-        result = await _deliver(sessions, _text_event(uid, "来週の火曜日は空いてますか？"))
+        result = await _deliver(sessions, _text_event(uid, text), open_to_all=open_to_all)
         left = await _left_behind(sessions, uid)
 
     _assert_nothing_happened(result, left)
@@ -171,16 +185,17 @@ async def test_the_keyword_in_the_middle_of_a_sentence_leaves_no_record(recordin
     _assert_nothing_happened(result, left)
 
 
+@SILENT
 @pytest.mark.asyncio
 @pytest.mark.parametrize("old_mode", ["manual", "shadow_pending_admin", "shadow_drafting"])
-async def test_someone_left_in_an_old_mode_gets_nothing(old_mode):
+async def test_someone_left_in_an_old_mode_gets_nothing(old_mode, text, open_to_all):
     """シャドーモードや古い自動返信のころの状態が残っている人（本番に 2026-10-18 時点で87人）にも、何もしない。
     状態も書き換えない。"""
     async with clinic() as (sessions, _ids):
         uid = f"U-{uuid4().hex}"
         await _set_state(sessions, uid, old_mode, {"customer_name": "記録 花子"})
 
-        result = await _deliver(sessions, _text_event(uid, "明日の10時に予約したいです"))
+        result = await _deliver(sessions, _text_event(uid, text), open_to_all=open_to_all)
         state = await _state(sessions, uid)
 
     assert result["sent"] == []

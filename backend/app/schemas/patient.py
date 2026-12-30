@@ -161,10 +161,15 @@ class PatientResponse(BaseModel):
     is_active: bool = True
     line_linked: bool = False  # LINE とつながっている
     line_autopilot_stopped: bool = False  # スタッフが自動の返事を止めている
+    line_reminder_enabled: bool = True  # 予約の前の日の LINE リマインドを送る
     created_at: datetime
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class LineReminderSetting(BaseModel):
+    enabled: bool
 
 
 class PatientPageResponse(BaseModel):

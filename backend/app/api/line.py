@@ -15,6 +15,7 @@ import traceback
 import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import replace as _replace_plan
+from enum import Enum
 from typing import Any, Iterable, NamedTuple, Optional
 from urllib.parse import parse_qs
 
@@ -48,7 +49,8 @@ from app.services.line_composer import (
     strip_greetings,
 )
 from app.services import (
-    autopilot_log, cancel_scope_words, change_draft, clinic_faq, confirmation, entry_choice, offered_slots, open_price, party_request,
+    autopilot_log, cancel_scope_words, change_draft, clinic_faq, confirmation, entry_choice, line_entry, offered_slots, open_price,
+    party_request,
     setup_wish, shorten_offer, shown_slots,
 )
 from app.services.confirm_words import (
@@ -147,6 +149,7 @@ from app.services.same_day_rule import (
     is_too_soon,
     parse_announced_at,
 )
+from app.services.line_reminder import reminded_day
 from app.services.line_reply import (
     capture_sent as _capture_sent_reply,
     end_capture as _end_reply_capture,
@@ -202,6 +205,14 @@ from app.services.patient_match import (
     find_unique_patient_by_reading_and_birth_date,
     lock_patients_by_phone,
     normalize_phone,
+)
+from app.services.reminder_reply import (
+    only_acknowledges,
+    only_chimes_in,
+    only_leads_to_a_question,
+    only_says_will_come,
+    speaks_of_coming,
+    read_opt_out,
 )
 from app.services.replaced_reservation import living_replacements
 from app.services.reservation_service import (
@@ -334,7 +345,7 @@ async def _record_undelivered_reply(db: AsyncSession, user_id: str) -> None:
         await create_notification(
             db,
             "line_manual_mode",
-            f"LINEの返事が患者さんに届いていません（送信に失敗）。予約表を確かめて、お電話などでご連絡ください: {patient.id}",
+            f"LINEの返事が患者さんに届いていません（送信に失敗）。予約表を確かめて、お電話などでご連絡ください: {patient.name}様",
         )
         await push_developer_sos_alert(
             "LINEの返事が患者さんに届いていません",
@@ -359,7 +370,7 @@ async def _report_given_up_event(user_id: str) -> None:
                 db,
                 "line_manual_mode",
                 "LINEの1通を最後まで処理できませんでした。LINEの画面と予約表を確かめて、"
-                f"返事が無ければお電話などでご連絡ください: {patient.id}",
+                f"返事が無ければお電話などでご連絡ください: {patient.name}様",
             )
             await db.commit()
             await push_developer_sos_alert(
@@ -1344,11 +1355,51 @@ def _button_answer_meaning(button_answer: dict) -> dict:
     return {"intent": "other", "polarity": polarity, "has_reservation_intent": False}
 
 
-async def _is_in_autopilot_setup(db: AsyncSession, user_id: str, text: str) -> bool:
-    """合言葉を送ってきた、または本人確認の途中。会話の状態は読むだけで作らない。"""
+class _SetupEntry(Enum):
+    """まだ自動予約とつながっていない人の1通を、本人確認でどう受けるか。"""
+
+    GOING = "going"  # 合言葉、または本人確認の途中
+    START = "start"  # 予約の話。ここから本人確認を始める（正解 A14）
+    AGAIN = "again"  # 日付が変わった途中の人の、入力の続き。はじめから聞き直す
+
+
+# はじめて受ける1通への最初の一言。日付が変わった人には、なぜもう一度聞くかを言う（Claude Code が決めたこと）
+_SETUP_OPENINGS = {
+    _SetupEntry.START: "ご連絡ありがとうございます。COCO整骨院の自動受付です。\n",
+    _SetupEntry.AGAIN: "日付が変わったため、ご本人の確認をはじめからお願いします。\n",
+}
+
+
+async def _setup_entry(db: AsyncSession, user_id: str, text: str | None) -> _SetupEntry | None:
+    """自動予約とつながっていない人の1通を受けるか。受けないとき（None）は、返信も記録もしない。会話の状態は読むだけで作らない。
+
+    text は文字の1通。画像・スタンプは None（本人確認の途中なら受けるが、始まりにはしない）。
+    """
     if (text or "").strip() == AUTOPILOT_SETUP_KEYWORD:
+        return _SetupEntry.GOING
+    state = await peek_user_state(db, user_id, wait_for_turn=True)
+    in_setup = state["mode"] in _AUTOPILOT_SETUP_MODES
+    if settings.line_autopilot_open_to_all is not True:
+        return _SetupEntry.GOING if in_setup else None
+    if in_setup and not _conversation_is_expired(state):
+        return _SetupEntry.GOING
+    if not text:
+        return None
+    if _talks_about_booking(text, practitioners=await _practitioner_names(db), menus=await _setup_menu_names(db)):
+        return _SetupEntry.START
+    return _SetupEntry.AGAIN if in_setup and _continues_identity_input(text, state["mode"]) else None
+
+
+def _continues_identity_input(text: str, mode: str | None) -> bool:
+    """日付が変わったあとに届いた、本人確認の入力の続きか（氏名・電話番号・生年月日・出していたボタンの答え）。"""
+    phone, body = _split_setup_phone(text)
+    if phone or _split_reading_and_birth_date(body)[1] or _ASKS_TO_RETYPE.search(text):
         return True
-    return await get_user_mode(db, user_id) in _AUTOPILOT_SETUP_MODES
+    if mode == "autopilot_setup_confirm_new" and confirmation.agrees_only(text, confirmation.REGISTER):
+        return True
+    rest = re.sub(r"\s+", "", line_entry.without_courtesies(text))
+    name = (written_name(text, with_phone=False) or "").replace(" ", "")
+    return bool(name) and rest in {name, f"{name}です"}
 
 
 def _autopilot_is_globally_enabled() -> bool:
@@ -2385,7 +2436,7 @@ async def _reask_confirmation(
             patient=patient,
             text=text,
             parsed_intent=parsed_intent,
-            notification=f"LINE確認の返答が読み取れず: {patient.id if patient else '-'}",
+            notification=f"LINE確認の返答が読み取れず: {_called(patient)}",
         )
         return
 
@@ -2673,7 +2724,7 @@ async def _start_cancel_flow(
     upcoming = reservations if reservations is not None else await _find_upcoming_reservations(db, patient.id)
     if not upcoming:
         await _reply_no_reservation_found(
-            db, user_id=user_id, reply_token=reply_token, notification=f"LINEキャンセル要確認: {patient.id}"
+            db, user_id=user_id, reply_token=reply_token, notification=f"LINEキャンセル要確認: {patient.name}様"
         )
         return
     said = _said_cancel_scope(text, upcoming)
@@ -2718,11 +2769,11 @@ _ONLY_STOPS = re.compile(
     r"(?:すみません|すいません|ごめんなさい|申し訳(?:ありません|ございません)|それでは|それなら|では|じゃあ|いいえ|いえ|いや"
     r"|やっぱり|やっぱ|やはり|今回は|今日は|本日は|一旦|いったん|とりあえず"
     r"|(?:また)?(?:明日|あした|明後日|来週|今夜|今晩|夜)(?:に(?:でも)?)?(?=(?:また|改めて|あらためて)?ご?連絡))*"
-    r"(?:(?:取り|と)?(?:やめ|止め)(?:ます|る|ておきます|ておく|ときます|とく|にします|にする)"
+    r"(?:(?:取り|と)?(?:やめ|止め)(?:ます|ました|る|た|ておきます|ておく|ときます|とく|(?:ておこう|とこう)(?:かな|と思います)?|にします|にする)"
     r"|(?:また|改めて|あらためて)(?:後で|あとで|後日|今度|こちらから|改めて|あらためて)?ご?連絡(?:します|いたします|致します|する|させてください|させていただきます)"
     r"|(?:後で|あとで|後日|こちらから)(?:また|改めて|あらためて)?ご?連絡(?:します|いたします|致します|する|させてください|させていただきます)"
     r"|(?<=[日週夜晩にも])ご?連絡(?:します|いたします|致します|する|させてください|させていただきます))"
-    r"(?:ね|よ|すみません|すいません|ごめんなさい|申し訳(?:ありません|ございません)|ありがとうございます|ありがとうございました)*"
+    r"(?:ね|よ|わ|すみません|すいません|ごめんなさい|申し訳(?:ありません|ございません)|ありがとうございます|ありがとうございました)*"
 )
 # 予約を選ぶ一覧への断り（Q06・IN31）。「いいえ、2番です」は断りではない
 _DECLINES_LIST = re.compile(r"(?:いいえ|いえ|いや|違います|ちがいます)(?:です|違います|ちがいます)?")
@@ -2788,6 +2839,11 @@ def _no_reservation_found_plan() -> ReplyPlan:
         facts=["恐れ入ります、ご予約が見つかりませんでした。", _PHONE_GUIDANCE],
         keep=["見つかりませんでした", *clinic_faq.CALL_THE_CLINIC_KEEP],
     )
+
+
+def _called(patient: Patient | None) -> str:
+    """スタッフへの通知に書く呼び方。内部の番号では、画面を見ても誰のことか分からないので、お名前で書く。"""
+    return f"{patient.name}様" if patient else "まだつながっていない方"
 
 
 async def _reply_no_reservation_found(
@@ -3562,7 +3618,7 @@ async def _route_cancel_request(
             named = upcoming  # 「今の予約をキャンセル」。2件以上なら一覧から選んでもらう（X1）
         if not upcoming and _names_reservation_outside_draft(text, parsed_intent, draft):
             await _reply_no_reservation_found(
-                db, user_id=user_id, reply_token=reply_token, notification=f"LINEキャンセル要確認: {patient.id}"
+                db, user_id=user_id, reply_token=reply_token, notification=f"LINEキャンセル要確認: {patient.name}様"
             )
             return True
         if named:
@@ -7432,7 +7488,7 @@ async def _answer_change_not_done(
             practitioner_id=practitioner_id,
             start_dt=start_dt,
             end_dt=end_dt,
-            notification=f"LINE予約変更を完了できず（{what}・{reason}）: 予約#{reservation_id} 患者{patient.id}",
+            notification=f"LINE予約変更を完了できず（{what}・{reason}）: 予約#{reservation_id} {patient.name}様",
         )
         return
     await _handoff_autopilot_to_human(
@@ -7442,7 +7498,7 @@ async def _answer_change_not_done(
         patient=patient,
         text=text,
         parsed_intent=parsed_intent,
-        notification=f"LINE予約変更を完了できず（{what}・{reason}）: 予約#{reservation_id} 患者{patient.id}",
+        notification=f"LINE予約変更を完了できず（{what}・{reason}）: 予約#{reservation_id} {patient.name}様",
     )
 
 
@@ -10767,6 +10823,19 @@ def _is_about_reservation(text: str | None) -> bool:
     )
 
 
+def _talks_about_booking(text: str | None, *, practitioners: Iterable[str], menus: Iterable[str]) -> bool:
+    """まだつながっていない人の1通が、予約の話か（正解 A14）。プログラムだけで見分け、AI には送らない。"""
+    rest = line_entry.without_courtesies(text)
+    _phone, body = _split_setup_phone(rest)
+    _reading, _birth_date, body = _split_reading_and_birth_date(body)
+    return line_entry.starts_reservation(
+        text, rest,
+        said=setup_wish.read_setup_message(body, practitioners=practitioners, menus=menus),
+        about_reservation=_is_about_reservation(rest),
+        tells_arrival=_is_late_notice(rest) or _tells_early_arrival(rest) or _tells_expected_arrival(rest),
+    )
+
+
 async def _setup_menu_names(db: AsyncSession) -> list[str]:
     menus = (await db.execute(select(Menu).where(Menu.is_active == True))).scalars().all()  # noqa: E712
     return [menu.name for menu in menus if menu.name and not is_channel_menu_name(menu.name)]
@@ -10795,12 +10864,19 @@ def _identity_question(mode: str | None, draft: dict) -> tuple[str, bool]:
 
 
 async def _reply_identity_question(
-    reply_token: str | None, *, mode: str | None, draft: dict, lead: str = "", answer: str | None = None
+    reply_token: str | None, *, mode: str | None, draft: dict, lead: str = "", answer: str | None = None, first: bool = False
 ) -> None:
-    """本人確認の質問を（出し直して）聞く。lead は受け取った一言、answer は質問への答え（別の吹き出しにする）。"""
+    """本人確認の質問を（出し直して）聞く。lead は受け取った一言、answer は質問への答え（別の吹き出しにする）。
+
+    first は、合言葉なしの始まりの1通への質問。一度だけ聞くことと、はじめての方の番号の書き方を添える。
+    """
     if not reply_token:
         return
     question, with_yes = _identity_question(mode, draft)
+    if first:
+        question = "ご本人の確認は、はじめの1回だけです。\n\n" + question
+        if not draft.get("setup_phone"):
+            question += "\nはじめての方は、ご連絡のつく電話番号を入力してください。"
     buttons = _build_setup_retry_quick_reply_items(include_confirm=with_yes)
     if answer is None:
         await reply_text_with_quick_reply(reply_token, lead + question, buttons)
@@ -10858,11 +10934,12 @@ _NO_SETUP_TURN = _SetupTurn("", None, frozenset(), None)
 
 
 async def _receive_setup_wish(
-    db: AsyncSession, *, user_id: str, text: str, mode: str, draft: dict, context: dict
+    db: AsyncSession, *, user_id: str, text: str, mode: str, draft: dict, context: dict, opening: bool = False
 ) -> _SetupTurn:
     """本人確認の途中で言われた希望・取消や変更の依頼・質問を受ける（正解 Q32・IN37・CD12・Q11）。
 
     予約は作らない。希望は文のまま覚え、本人確認が済んだあとに改めて受ける。何も入っていなければ、入力の答えとして読ませる。
+    opening は、合言葉なしの始まりの1通。まだつながっていない人の文を AI に送らず、質問も文ごと覚えて、確認のあとに答える（A14）。
     """
     _phone, body = _split_setup_phone(text)
     _reading, birth_date, body = _split_reading_and_birth_date(body)
@@ -10883,6 +10960,9 @@ async def _receive_setup_wish(
         about_reservation, wish = False, setup_wish.as_restatement(wish)
     if mode == "autopilot_setup_reading_birth" and kinds == {setup_wish.DATE} and setup_wish.looks_like_birth_date(wish):
         kinds = frozenset()  # 年の無い生年月日。入力の答えとして聞き直す
+    asks_first = opening and not about_reservation and bool(said.said) and (bool(said.question_category or said.question) or not kinds)
+    if asks_first:
+        wish, kinds = said.said, kinds | {setup_wish.BOOKING}
 
     lead, answer, over = "", None, False
     lengths = asked_lengths(wish) if kinds else []
@@ -10911,6 +10991,8 @@ async def _receive_setup_wish(
             lead += "かしこまりました。\n"  # 担当を決めないので、覚えるものは無い（正解 A71）
         elif setup_wish.USUAL in kinds and kinds <= {setup_wish.USUAL, setup_wish.BOOKING}:
             lead += "「いつもの」のご希望を承りました。本人確認が済みましたら、続けてご案内します。\n"
+        elif asks_first:
+            lead += "ご本人の確認が済みましたら、続けてご案内します。\n"
         elif kinds - {setup_wish.PARTY, setup_wish.BOOKING} or setup_wish.PARTY not in kinds:
             lead += "ご希望を承りました。本人確認が済みましたら、空きを確かめてお取りします。\n"
         if setup_wish.PARTY in kinds:
@@ -10926,7 +11008,7 @@ async def _receive_setup_wish(
         typed_name = setup_wish.read_setup_message(typed_text, practitioners=people, menus=menus).name
     name = extract_full_name(typed_name) if typed_name else None
     typed_something = bool(_phone or birth_date or name)
-    if not about_reservation and (
+    if not opening and not about_reservation and (
         said.question_category or (not kinds and not typed_something and setup_wish.asks_something(said.said))
     ):
         answer = await _answer_during_identity(db, question=said.question or said.said, category=said.question_category)
@@ -11013,8 +11095,9 @@ async def _handle_autopilot_setup_message(
     reply_token: str | None,
     display_name: str | None,
     state: dict,
+    opening: _SetupEntry | None = None,
 ) -> bool:
-    """合言葉で開始する、氏名単独照合を行わないLINE連携セットアップ。"""
+    """氏名単独照合を行わないLINE連携セットアップ。合言葉か、予約の話（opening＝その始まりの1通・正解 A14）で始まる。"""
     mode = state.get("mode")
     draft = state.get("draft") or {}
 
@@ -11029,7 +11112,7 @@ async def _handle_autopilot_setup_message(
     if mode not in _AUTOPILOT_SETUP_MODES:
         return False
 
-    if _says_only_stop_procedure(text):
+    if not opening and _says_only_stop_procedure(text):
         # 本人確認の最中の「やっぱりやめます」「また連絡します」（正解 Q08）。入力した内容を捨てて終える
         await set_context_value(db, user_id, _SETUP_WISH_KEY, None)
         await set_context_value(db, user_id, _SETUP_WISH_ON_KEY, None)
@@ -11043,10 +11126,19 @@ async def _handle_autopilot_setup_message(
     agrees = mode == "autopilot_setup_confirm_new" and confirmation.agrees_only(text, confirmation.REGISTER)
     # 希望や質問が読めた文は、AI の「入力のやり直し」の判定に回さない（「やっぱり15時で」で、入力した氏名を捨てない）。
     # 「やり直したい」「間違えました」があるときだけ、先にやり直しかを確かめる
-    asks_to_retype = bool(_ASKS_TO_RETYPE.search(text or ""))
+    asks_to_retype = not opening and bool(_ASKS_TO_RETYPE.search(text or ""))
     turn = _NO_SETUP_TURN
     if not agrees and not asks_to_retype:
-        turn = await _receive_setup_wish(db, user_id=user_id, text=text, mode=mode, draft=draft, context=context)
+        turn = await _receive_setup_wish(
+            db, user_id=user_id, text=text, mode=mode, draft=draft, context=context, opening=bool(opening)
+        )
+    if opening:
+        if opening is _SetupEntry.START and turn.answer and not turn.lead:
+            # ご本人以外の予約の話だけ。電話を案内し、ご本人の確認は始めない（正解 A85）
+            await reset_user_conversation(db, user_id, reason="other_person_only")
+            await reply_to_line(reply_token, turn.answer)
+            return True
+        turn = turn._replace(lead=_SETUP_OPENINGS[opening] + turn.lead)
     control = {}
     if not turn.found:
         control = await classify_conversation_control(_redact_identity_control_text(text), "identity_setup")
@@ -11094,7 +11186,9 @@ async def _handle_autopilot_setup_message(
                 )
             return True
         if not name or not phone:
-            await _reply_identity_question(reply_token, mode=mode, draft=entered, lead=turn.lead, answer=turn.answer)
+            await _reply_identity_question(
+                reply_token, mode=mode, draft=entered, lead=turn.lead, answer=turn.answer, first=bool(opening)
+            )
             return True
 
         await merge_user_draft(db, user_id, entered)
@@ -11811,7 +11905,7 @@ async def _handle_early_arrival(
         # 予約の無い日・時刻を言っている（「明日の14時に早めに行きます」）。来たい日時の話として、今までの流れに任せる
         return False
     if upcoming:
-        await create_notification(db, "line_manual_mode", f"LINE早い到着の連絡: {patient.id}")
+        await create_notification(db, "line_manual_mode", f"LINE早い到着の連絡: {patient.name}様")
     guides_hotpepper = _only_hotpepper_bookings(upcoming)
     if not in_progress:
         await reset_user_conversation(db, user_id, reason="needs_human")
@@ -11890,8 +11984,20 @@ async def _answer_late_notice_or_consultation(
         plan = _late_notice_plan()
     else:
         plan = _chat_change_guidance_plan(len(upcoming))
+    if not is_late_notice and _TELLS_PAIN.search(text or "") and not _ASKS_IF_IT_HURTS.search(text or ""):
+        facts = plan.facts if upcoming else [_PHONE_GUIDANCE]  # 「大変申し訳ございません」の代わりに、いたわりの一言
+        plan = _replace_plan(plan, facts=[_KIND_WORD, *facts], keep=[*plan.keep, "お辛い"])
     if reply_token:
         await reply_to_line(reply_token, await _polished_from_plan(plan))
+
+
+# 痛み・ケガの訴え（A45）。症状への助言や見立ては書かず、いたわりの一言だけを案内の前に付ける（Claude Code が決めたこと）
+_KIND_WORD = "お辛いところ、ご連絡ありがとうございます。"
+_TELLS_PAIN = re.compile(
+    r"痛[いむめくみ]|激痛|つら[いくす]|辛[いくす]|しび?れ|痺れ|寝違|ぎっくり|ギックリ|捻挫|ねんざ|くじ[いき]|ひね[っり]|捻[っり]"
+    r"|腫れ|ケガ|けが|怪我|骨折|ぶつけ|転ん|転倒|動けな|動かな[いく]|回らな[いく]|上がらな[いく]"
+)
+_ASKS_IF_IT_HURTS = re.compile(r"痛(?:い(?:です|の|ん)*(?:か|かな|[?？])|く(?:な|あり)|み(?:は|って))")
 
 
 def _phone_guidance_plan() -> ReplyPlan:
@@ -11919,7 +12025,8 @@ async def _handoff_autopilot_to_human(
     """
     count = await bump_autopilot_failures(db, user_id, window=_FAILURE_COUNT_WINDOW)
     phone = count >= 2
-    autopilot_log.note("handoff", notification=notification, failure_count=count, guidance="phone" if phone else "retry")
+    # 通知にはお名前が入る。会話の記録には、何の通知かだけを残す
+    autopilot_log.note("handoff", notification=notification.partition(": ")[0], failure_count=count, guidance="phone" if phone else "retry")
     await create_notification(
         db,
         "line_manual_mode",
@@ -11997,7 +12104,7 @@ async def _answer_unreadable_without_question(
             patient=patient,
             text=text,
             parsed_intent=parsed_intent,
-            notification=f"LINEの文が読み取れず: {patient.id if patient else user_id}",
+            notification=f"LINEの文が読み取れず: {_called(patient)}",
         )
         return
     await set_context_value(db, user_id, _ASKED_BUSINESS_KEY, now_jst().isoformat())
@@ -12153,7 +12260,7 @@ async def _set_price_question_aside(
     if parsed.get("intent") == "question" and await _wishes_beside_the_price(db, text, parsed, mode=mode, draft=draft):
         changing = mode in _CHANGE_MODES or _has_change_intent(beside or text)
         parsed = {**parsed, "intent": "change" if changing else "new", "has_reservation_intent": True, "needs_human": False}
-    await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {patient.id}")
+    await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {patient.name}様")
     _place_answer_first("\n\n".join(answers), waits=confirming)
     return beside or text, parsed
 
@@ -12232,7 +12339,7 @@ async def _send_to_the_phone_and_reshow(
 ) -> None:
     """答えの決まっていない質問への返事。答えを作らずに医院への電話を案内し、今の質問・確認を出し直す（正解 B7・Q27）。"""
     await create_notification(
-        db, "line_manual_mode", f"LINE問い合わせ対応: {patient.id}（患者へ電話をお願いする案内を送信）"
+        db, "line_manual_mode", f"LINE問い合わせ対応: {patient.name}様（患者へ電話をお願いする案内を送信）"
     )
     await _answer_and_reshow_question(
         db, user_id=user_id, reply_token=reply_token, answer=clinic_faq.CLINIC_ANSWERS["phone"].answer, mode=mode
@@ -12263,7 +12370,7 @@ async def _reply_price_guidance(
     （始める前なら入口のボタン）をそのまま出し直す（Q27。1つの返信にまとめるのは、I6 の聞き返しと同じ形）。
     院内の通知は記録として残すだけ。
     """
-    await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {patient.id}")
+    await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {patient.name}様")
     if not reply_token:
         return
     guidance = await build_price_guidance_message(db)
@@ -13506,7 +13613,7 @@ async def _reoffer_autopilot_candidates(
                 patient=patient,
                 text=text,
                 parsed_intent=parsed_intent,
-                notification=f"LINE候補提示が続けて不成立: {patient.id}",
+                notification=f"LINE候補提示が続けて不成立: {patient.name}様",
             )
             return True
         if reply_token and not today_only and preferred_id and _practitioner_is_named(draft):
@@ -14027,7 +14134,12 @@ def _question_being_asked(state: dict) -> list[dict]:
     saved = context.get(_LAST_PROMPT_KEY)
     if expired or not isinstance(saved, list):
         return []
-    return [message for message in saved if isinstance(message, dict)]
+    # 関係性の挨拶は、その日のうち1回（正解 B4）。最初に見せたときに済んでいるので、出し直すときは付けない
+    return [
+        {**message, "text": strip_greetings(message["text"])} if isinstance(message.get("text"), str) else message
+        for message in saved
+        if isinstance(message, dict)
+    ]
 
 
 def _reservation_stamp(reservation: Reservation) -> str:
@@ -14177,6 +14289,8 @@ async def _handle_attendance_unsure(
         return False
     absent = attendance == "unsure_absent"
     upcoming = await _find_upcoming_reservations(db, patient.id)
+    if upcoming and mode in {None, "idle"} and _tells_late_with_the_day(text):
+        return False
 
     changing = [r for r in upcoming if r.id == draft.get("autopilot_change_reservation_id")]
     if mode in _CHANGE_MODES and any(is_hotpepper_booking(r) for r in changing):
@@ -14472,6 +14586,99 @@ def _event_received_epoch(event: dict, fallback: float) -> float:
     return min(value, fallback) if value > 0 else fallback
 
 
+async def _receive_reply_to_reminder(
+    db: AsyncSession, *, user_id: str, reply_token: str | None, patient: Patient, text: str, state: dict
+) -> tuple[str | None, dict]:
+    """前の日のリマインドへの返事（正解 N3・N4）。ここで済めば None、まだ用件があればその文を、会話の状態と一緒に返す。
+
+    「はい」「明日10時に伺います」のような用件の無い返事には、返信しない。ただし、こちらが何かをたずねている途中なら、
+    その質問への「はい」かもしれないので、いつもどおり読む。
+    """
+    today = now_jst().date()
+    day = reminded_day(state.get("context_data"), today)
+    opted_out = read_opt_out(text, just_reminded=day is not None)
+    if day is None and opted_out is None:
+        return text, state
+    asking = state.get("mode") in _AUTOPILOT_BOOKING_MODES
+    if asking and day and _conversation_is_expired(state):
+        # 前の日までの途中の会話ではなく、リマインドへの返事として読む（「改めてご希望の日時を」と返さない）
+        await reset_user_conversation(db, user_id, reason="after_reminder")
+        state = await get_user_state(db, user_id)
+        asking = False
+    booked = await _find_upcoming_reservations(db, patient.id)
+    if opted_out is None:
+        if asking:
+            return text, state
+        slots = (await _slots_by_day(db, booked)).get(day, [])
+        return None if only_acknowledges(text, today, slots) else text, state
+
+    if patient.line_reminder_enabled:
+        # 外すのはスタッフ（患者さんの画面のチェック1つ）
+        await create_notification(db, "line_manual_mode", f"LINEの前日リマインドを止めてほしいとのこと: {patient.name}様")
+        told = "かしこまりました。前日のお知らせをお送りしないよう、スタッフに申し伝えます。"
+    else:
+        told = "前日のお知らせは、すでにお送りしない設定になっております。"
+    if opted_out:
+        _REPLY_ACK.set(told)
+        return opted_out, state
+    if booked:
+        told += "\nご予約は、そのまま承っております。"
+    if asking:
+        await _tell_and_reshow_question(db, user_id=user_id, reply_token=reply_token, lead=told)
+    elif reply_token:
+        await reply_to_line(reply_token, told)
+    return None, state
+
+
+# 「質問してもいいですか？」とだけ言われたとき（Claude Code が決めたこと）。中身は次の1通で受ける
+_GO_AHEAD_AND_ASK = "はい、どうぞ。ご質問の内容を、このままお送りください。"
+
+
+async def _slots_by_day(db: AsyncSession, reservations: list[Reservation]) -> dict[date, list[tuple[datetime, str]]]:
+    """予約の日ごとの、開始と担当の名前。"""
+    slots: dict[date, list[tuple[datetime, str]]] = {}
+    for reservation in reservations:
+        start = reservation.start_time.astimezone(JST)
+        name = await _practitioner_name_of(db, reservation.practitioner_id) or ""
+        slots.setdefault(start.date(), []).append((start, name))
+    return slots
+
+
+async def _says_will_come_as_booked(db: AsyncSession, text: str, booked: list[Reservation]) -> bool:
+    today = now_jst().date()
+    return any(only_says_will_come(text, today, slots) for slots in (await _slots_by_day(db, booked)).values())
+
+
+async def _needs_no_reply(db: AsyncSession, *, user_id: str, patient: Patient, text: str, state: dict) -> bool:
+    """手続きの外の「了解」「う〜ん…」「ありがとうございます」か（原則4・A03・A37・A43・A88）。AI の読み取りより先に決める。
+
+    AI が「新しい予約」と読むと、いつもの内容の確認が始まっていた。確認や質問を出している場面には使わない
+    （確認への「はい」を相づちと読んで、取り消しが実行されなかったことがある）。
+    手続きの外でも、こちらの質問への答えになる言葉（「はい」「お願いします」）は、質問を出しているあいだは読む。
+    """
+    context = state.get("context_data") or {}
+    if state.get("mode") not in {None, "idle"} or context.get(_I6_PENDING_KEY):
+        return False
+    asked = _question_being_asked(state) or context.get(_OPENINGS_ANSWERED_KEY) or _asked_business_recently(context)
+    if not only_chimes_in(text, booked=False):
+        if not speaks_of_coming(text):
+            return False
+        booked = await _find_upcoming_reservations(db, patient.id)
+        if not booked:
+            return False
+        # 「明日お伺いします」は、予約のとおりなら連絡だけ。日時をたずねているあいだは、その答えかもしれないので読む
+        if not only_chimes_in(text, booked=True) and (asked or not await _says_will_come_as_booked(db, text, booked)):
+            return False
+    if asked and confirmation.agrees_only(text, confirmation.BOOKING):
+        return False
+    autopilot_log.note("no_reply", reason="only_chimes_in")
+    _I6_THIS_TURN.set(True)  # 黙った1通で、出している質問（last_prompt）を忘れない
+    await set_context_value(db, user_id, STAFF_NOTICE_KEY, None)
+    if context.get("recent_completed_booking"):
+        await clear_recent_completed_booking(db, user_id)
+    return True
+
+
 async def _handle_text_message(event: dict, db: AsyncSession):
     received_epoch = _time_module.time()
     text = event.get("message", {}).get("text", "")
@@ -14482,17 +14689,24 @@ async def _handle_text_message(event: dict, db: AsyncSession):
     if not user_id:
         return
 
-    # 返事をするのは、自動予約の人と、合言葉で本人確認を始めた人（途中の人を含む）だけ。
-    # それ以外の人には何もしない（返信・AI・プロフィールの取得・会話の状態・記録・通知なし）。
+    # 返事をするのは、自動予約の人・本人確認の途中の人と、予約の話をした人（ここから本人確認を始める・正解 A14）。
+    # それ以外の1通には何もしない（返信・AI・プロフィールの取得・会話の状態・記録・通知なし）。
     # スタッフが公式アカウントの画面から手で返す。シャドーモードはここで閉じた（オーナー 2026-10-17）。
     # 全体のスイッチを切ったときも同じで、古い自動返信には落ちない。
     if not _autopilot_is_globally_enabled():
         return
     line_patient = await _find_line_patient(db, user_id)
     is_autopilot_patient = bool(line_patient and line_patient.line_autopilot_enabled)
-    if not is_autopilot_patient and not await _is_in_autopilot_setup(db, user_id, text):
+    entry = None if is_autopilot_patient else await _setup_entry(db, user_id, text)
+    if not is_autopilot_patient and entry is None:
         return
     _ANSWERING_THIS_EVENT.set(True)
+    opening = entry if entry in _SETUP_OPENINGS else None
+    if opening:
+        # 前の会話の下書き・前の日の希望は持ち込まない
+        await reset_user_conversation(db, user_id, mode="autopilot_setup_name_phone", reason=f"setup_{opening.value}")
+        await _forget_identity_progress(db, user_id)
+        clear_debounce(user_id)
 
     user_state = await get_user_state(db, user_id)
     if "context_data" in user_state:
@@ -14501,6 +14715,12 @@ async def _handle_text_message(event: dict, db: AsyncSession):
     else:
         _AUTOPILOT_DB_CONTEXT.set(None)
         _AUTOPILOT_USER_CONTEXT.set(None)
+    if is_autopilot_patient and not _BUTTON_ANSWER.get() and not _ENTRY_ANSWER.get():
+        text, user_state = await _receive_reply_to_reminder(
+            db, user_id=user_id, reply_token=reply_token, patient=line_patient, text=text, state=user_state
+        )
+        if text is None:
+            return
     display_name = await _get_line_display_name(user_id)
     if _conversation_is_expired(user_state):
         expired_mode = user_state.get("mode")
@@ -14544,6 +14764,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
         reply_token=reply_token,
         display_name=display_name,
         state=user_state,
+        opening=opening,
     ):
         return
     line_patient = await _find_line_patient(db, user_id)
@@ -14635,7 +14856,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                 )
             else:
                 await _reply_no_reservation_found(
-                    db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.id}"
+                    db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.name}様"
                 )
             return
         await clear_user_draft(db, user_id)
@@ -14704,6 +14925,14 @@ async def _handle_text_message(event: dict, db: AsyncSession):
         )
         return
     said_now = (event.get("message") or {}).get("text") or text
+    if not _BUTTON_ANSWER.get() and not _ENTRY_ANSWER.get():
+        if await _needs_no_reply(db, user_id=user_id, patient=line_patient, text=said_now, state=user_state):
+            return
+        if only_leads_to_a_question(said_now):
+            await _answer_and_reshow_question(
+                db, user_id=user_id, reply_token=reply_token, answer=_GO_AHEAD_AND_ASK, mode=current_mode
+            )
+            return
     if party == party_request.OTHER_PERSON:
         # ご本人以外の予約は、作らない・消さない・変えない。電話を案内し、今の手続きはそのまま続ける（正解 A85・IN43）
         own = party_request.own_request_beside_other_person(said_now)
@@ -14843,7 +15072,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
         return
     # キャンセル料がかかるかの質問（CD112・A84）。院の決まりを決まった文で答える（院長 2026-12-24）
     if await _asks_only_the_cancel_fee(db, text, parsed_intent, mode=current_mode, draft=prev_draft):
-        await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {line_patient.id}")
+        await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {line_patient.name}様")
         await _answer_and_reshow_question(
             db, user_id=user_id, reply_token=reply_token, answer=open_price.CANCEL_FEE_GUIDANCE, mode=current_mode
         )
@@ -15129,7 +15358,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
         elif not upcoming_now and _names_reservation_outside_draft(text, parsed_intent, prev_draft):
             # 予約が1件も無い人が、今作っている予約ではない予約を名指しした（正解 Q09）
             await _reply_no_reservation_found(
-                db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.id}"
+                db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.name}様"
             )
             return
         elif _is_bare_change_request(text):
@@ -15379,6 +15608,8 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             and prev_draft.get("autopilot_change_opened_by") == "late_notice"
         )
     )
+    # 日を言った遅刻の連絡（「明日10分くらい遅れるかもしれません」）。前の日のリマインドへの返事は、この形になりやすい
+    late_with_the_day = on_no_procedure and _tells_late_with_the_day(text)
     late_notice_answered = _late_notice_was_just_answered(user_state.get("context_data"))
     if _LATE_NOTICE_ANSWERED_KEY in (user_state.get("context_data") or {}):
         await set_context_value(db, user_id, _LATE_NOTICE_ANSWERED_KEY, None)  # 効くのは、案内の次の1通だけ
@@ -15401,22 +15632,23 @@ async def _handle_text_message(event: dict, db: AsyncSession):
     asks_change = on_no_procedure and _asks_to_change_reservation(text, parsed_intent)
     booked_now = (
         await _find_upcoming_reservations(db, line_patient.id)
-        if asks_change or (on_no_procedure and (tells_arrival or _is_late_notice(text)))
+        if asks_change or (on_no_procedure and (tells_arrival or late_with_the_day or _is_late_notice(text)))
         else []
     )
+    late_with_the_day = late_with_the_day and bool(booked_now)
     if on_no_procedure and not booked_now and (parsed_intent or {}).get("intent") == "new":
         tells_arrival = False  # 予約が無い人の「行けるのは15時になります」は、新しい予約の希望（正解 Q31 は予約がある人の話）
     if (
         not explicit_choice
         and current_mode not in _NEW_BOOKING_MODES
-        and (tells_arrival or _is_late_notice(text))
+        and (tells_arrival or late_with_the_day or _is_late_notice(text))
         and (
             tells_arrival
             or (on_no_procedure and not booked_now and (parsed_intent or {}).get("intent") != "new")
             or await _find_upcoming_reservations(db, line_patient.id)
         )
     ):
-        await create_notification(db, "line_manual_mode", f"LINE遅刻の連絡: {line_patient.id}")
+        await create_notification(db, "line_manual_mode", f"LINE遅刻の連絡: {line_patient.name}様")
         await _answer_late_notice_or_consultation(
             db, user_id=user_id, reply_token=reply_token, patient=line_patient, text=text
         )
@@ -15425,7 +15657,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
         # 予約が1件も無い人の「変更したい」「担当を変えたい」「半分に」「時間を遅くしたい」（正解 Q09）。
         # AI が新しい予約と読んでも、予約は作らず、見つからないことと電話を伝えて終える
         await _reply_no_reservation_found(
-            db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.id}"
+            db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.name}様"
         )
         return
     if (
@@ -15460,7 +15692,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             or _requires_human_priority(parsed_intent, text)
         )
     ):
-        await create_notification(db, "line_manual_mode", f"LINE手動対応: {line_patient.id}（患者へ電話をお願いする案内を送信）")
+        await create_notification(db, "line_manual_mode", f"LINE手動対応: {line_patient.name}様（患者へ電話をお願いする案内を送信）")
         if (
             _requires_human_priority(parsed_intent, text)
             or not parsed_intent.get("has_reservation_intent")
@@ -15491,14 +15723,14 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             price = None
             if read.get("price"):
                 # 料金もたずねていれば、決まった案内と2択を1通にまとめる（正解 A63・B6）
-                await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {line_patient.id}")
+                await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {line_patient.name}様")
                 price = await build_price_guidance_message(db)
             await _ask_entry_choice(
                 db, user_id=user_id, reply_token=reply_token, patient=line_patient, kept=read["kept"], price=price
             )
             return
         if read.get("late"):
-            await create_notification(db, "line_manual_mode", f"LINE遅刻の連絡: {line_patient.id}")
+            await create_notification(db, "line_manual_mode", f"LINE遅刻の連絡: {line_patient.name}様")
             await _answer_late_notice_or_consultation(
                 db, user_id=user_id, reply_token=reply_token, patient=line_patient, text=text
             )
@@ -16234,7 +16466,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                 patient=line_patient,
                 text=text,
                 parsed_intent=parsed_intent,
-                notification=f"LINE予約の枠が選択と一致せず中止（{mismatch}）: {line_patient.id}",
+                notification=f"LINE予約の枠が選択と一致せず中止（{mismatch}）: {line_patient.name}様",
             )
             return
 
@@ -16629,7 +16861,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                 patient=line_patient,
                 text=text,
                 parsed_intent=parsed_intent,
-                notification=f"LINEキャンセル対象を選べず: {line_patient.id}",
+                notification=f"LINEキャンセル対象を選べず: {line_patient.name}様",
             )
             return
         if reply_token or _DEFERRED_REPLY_USER.get():
@@ -16882,7 +17114,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                     patient=line_patient,
                     text=text,
                     parsed_intent=parsed_intent,
-                    notification=f"LINE変更対象を選べず: {line_patient.id}",
+                    notification=f"LINE変更対象を選べず: {line_patient.name}様",
                 )
                 return
             await merge_user_draft(db, user_id, {_CONFIRM_UNCLEAR_KEY: unclear})
@@ -16897,7 +17129,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
             await _start_change_from_entry(db, user_id=user_id, reply_token=reply_token, reservations=remaining)
             return
         await _reply_no_reservation_found(
-            db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.id}"
+            db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.name}様"
         )
         return
 
@@ -17487,7 +17719,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                     patient=line_patient,
                     text=text,
                     parsed_intent=parsed_intent,
-                    notification=f"LINE予約変更の枠が選択と一致せず中止（{mismatch}）: {line_patient.id}",
+                    notification=f"LINE予約変更の枠が選択と一致せず中止（{mismatch}）: {line_patient.name}様",
                 )
                 return
         menu_change = pending_menu
@@ -18008,7 +18240,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                     mode=current_mode,
                 )
             return
-        notification = f"LINE問い合わせ対応: {line_patient.id}"
+        notification = f"LINE問い合わせ対応: {line_patient.name}様"
         if (parsed_intent or {}).get("confidence") != "low":
             # 予約ボードの事実にも院の案内の一覧にも答えの無い質問（「Wi-Fiはありますか」）。答えを作らずに医院への電話を案内し、
             # 今の質問を出し直す（正解 B7・Q27）。読めなかった返事ではないので、「最初からやり直してください」と言わない
@@ -18089,7 +18321,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
                 )
                 return
             await _reply_no_reservation_found(
-                db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.id}"
+                db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {line_patient.name}様"
             )
             return
         parsed_change = settled_change or await _parse_said(
@@ -19538,6 +19770,16 @@ def _tells_being_late(text: str) -> bool:
     return _is_late_notice(text) or _is_late_notice(entry_choice.without_day_words(text))
 
 
+# 遅くなることを訳に、別の日時を頼んでいる文
+_WISHES_ANOTHER_TIME = re.compile(r"たい(?!へん)|ほしい|欲しい|別の?日|[他ほ]か?の日|(?:が|で)(?:いい|良い|よい)|ずら")
+
+
+def _tells_late_with_the_day(text: str) -> bool:
+    """日を言っている遅刻の連絡だけの文か（「明日10分くらい遅れるかもしれません」）。予約がある人の、手続きの外の文に使う。"""
+    said = _joined_text(text)
+    return _tells_being_late(text) and not _WISHES_ANOTHER_TIME.search(said) and not _has_change_intent(text)
+
+
 def _asks_but_wishes(said: str, fields: dict) -> bool:
     """たずねる形でも希望として受ける文か：分数だけの「30分でもいいですか？」（A59）・「15時お願いできますか」（A47）・「このあとすぐ行けますか」（A95）。"""
     return (
@@ -19776,7 +20018,7 @@ async def _answer_entry_choice(
         upcoming = await _find_upcoming_reservations(db, patient.id)
         if not upcoming:
             await _reply_no_reservation_found(
-                db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {patient.id}"
+                db, user_id=user_id, reply_token=reply_token, notification=f"LINE変更要確認: {patient.name}様"
             )
             return
         if target is None and len(upcoming) > 1:
@@ -19860,7 +20102,7 @@ async def _handle_entry_choice_reply(
         return await leave()
     if _tells_being_late(text) or _tells_expected_arrival(text):
         # 遅刻の連絡（A36・A89・A90）。いつもの返事をして、2択を出し直す
-        await create_notification(db, "line_manual_mode", f"LINE遅刻の連絡: {patient.id}")
+        await create_notification(db, "line_manual_mode", f"LINE遅刻の連絡: {patient.name}様")
         await _answer_and_reshow_question(
             db, user_id=user_id, reply_token=reply_token, answer=await _polished_from_plan(_late_notice_plan()),
             mode=_ENTRY_CHOICE_MODE,
@@ -19928,7 +20170,7 @@ async def _handle_entry_choice_reply(
     if has_wish:
         if said != text and not (_PRICE_BESIDE_WISH.get() or {}).get("price"):
             # 料金の決まった案内は、次に出す文の頭に置く（A63・B6）
-            await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {patient.id}")
+            await create_notification(db, "line_manual_mode", f"LINE料金問い合わせ: {patient.name}様")
             _place_answer_first(await build_price_guidance_message(db))
         kept = entry_choice.fold(kept, said, parsed, fields, today)
         if told_limit or set(fields) <= {"anyone", "people"}:
@@ -19949,7 +20191,7 @@ async def _handle_entry_choice_reply(
         patient=patient,
         text=text,
         parsed_intent=parsed_intent,
-        notification=f"LINE確認の返答が読み取れず: {patient.id}",
+        notification=f"LINE確認の返答が読み取れず: {patient.name}様",
     )
     return "replied"
 
@@ -20045,7 +20287,7 @@ async def _handle_entry_postback(
         # ［予約を変更する］を押したときには予約が無くなっていた。文字の「変更したい」と同じに受ける
         # （正解 Q09。Claude Code が決めたこと：変更を選んだ人に、新しい予約の質問をしない）
         await _reply_no_reservation_found(
-            db, user_id=actor_user_id, reply_token=reply_token, notification=f"LINE変更要確認: {patient.id}"
+            db, user_id=actor_user_id, reply_token=reply_token, notification=f"LINE変更要確認: {patient.name}様"
         )
         return
     await _mark_entry_opened(db, actor_user_id)
@@ -20226,7 +20468,7 @@ async def _handle_non_text_message(event: dict, db: AsyncSession) -> None:
     patient = await _find_line_patient(db, user_id)
     state = await peek_user_state(db, user_id, wait_for_turn=True)
     mode, context = state["mode"], state["context_data"]
-    if not (patient and patient.line_autopilot_enabled) and mode not in _AUTOPILOT_SETUP_MODES:
+    if not (patient and patient.line_autopilot_enabled) and await _setup_entry(db, user_id, None) is None:
         return
     if mode == "manual" and _stopped_by_staff(context):
         return
@@ -20289,6 +20531,13 @@ async def _notify_webhook_failure(event: dict, error: Exception) -> None:
             logger.exception("failed to reply after webhook failure")
 
 
+async def _is_setup_turn(event: dict, db: AsyncSession, text: str | None, mode: str | None) -> bool:
+    """自動予約とつながっていない人の1通を、記録に残すか。受ける1通だけ（受け口と同じ判定・正解 A8・A14）。"""
+    if event.get("type") == "postback":
+        return mode in _AUTOPILOT_SETUP_MODES
+    return await _setup_entry(db, (event.get("source") or {}).get("userId"), text) is not None
+
+
 async def _dispatch_line_event(event: dict, db: AsyncSession) -> None:
     event_context = _LINE_WEBHOOK_EVENT_ID.set(event.get("webhookEventId"))
     # 返信を作る処理（挨拶の判定など）が読むセッションと相手は、1通ごとに入れ直して最後に戻す。
@@ -20314,12 +20563,7 @@ async def _dispatch_line_event(event: dict, db: AsyncSession) -> None:
         if await is_stopped_line(db, (event.get("source") or {}).get("userId")):
             return
         # LINE自動予約の記録。autopilot の人と登録の途中の人の分だけ、1通ごとに1行残す
-        async with autopilot_log.recording(
-            event,
-            db,
-            setup_modes=_AUTOPILOT_SETUP_MODES,
-            setup_keyword=AUTOPILOT_SETUP_KEYWORD,
-        ):
+        async with autopilot_log.recording(event, db, in_setup=lambda text, mode: _is_setup_turn(event, db, text, mode)):
             if event.get("type") == "message" and event.get("message", {}).get("type") == "text":
                 await _handle_text_message(event, db)
             elif event.get("type") == "postback":

@@ -111,7 +111,8 @@ async def _answer_at_once(sessions, ids, box: Inbox, scene: str, wording: str, p
 
     seen = (wording, screen, [_hours(r) for r in mine], told, again)
     assert await _doubled(sessions) == [], seen
-    assert told and again, seen  # 返事が無いまま止まらない
+    # 返事が無いまま止まらない。手続きが済んだあとの、もう一度の「はい」には返信しない（A03）
+    assert told and (again or wording == "はい"), seen
     assert len(mine) <= 1, seen  # 同じ言い方をもう一度送っても、予約は増えない
     if scene == "cancel":
         assert ("ご予約をキャンセルしました" in told) == (kept.status == "CANCELLED"), seen

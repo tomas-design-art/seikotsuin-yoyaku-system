@@ -153,6 +153,8 @@ export const resumeLineAutopilot = (id: number) =>
   api.post<Patient>(`/patients/${id}/line-autopilot-resume`);
 export const unlinkLine = (id: number) =>
   api.post<Patient>(`/patients/${id}/line-unlink`);
+export const setLineReminder = (id: number, enabled: boolean) =>
+  api.put<Patient>(`/patients/${id}/line-reminder`, { enabled });
 export const purgePatient = (id: number, reason: string) =>
   api.post(`/patients/${id}/purge`, { reason });
 export const importPreview = (file: File) => {

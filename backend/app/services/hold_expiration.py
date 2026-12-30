@@ -440,7 +440,35 @@ async def cleanup_processed_line_events():
         logger.info("deleted %d processed LINE webhook events", deleted)
 
 
+async def cleanup_line_autopilot_logs():
+    """LINE自動予約の会話の記録は、患者の文面を含むため、調べ物に要る期間だけ残す。"""
+    from app.models.line_autopilot_log import LineAutopilotLog
+
+    days = settings.line_autopilot_log_retention_days
+    if days <= 0:
+        return
+    async with async_session() as db:
+        result = await db.execute(
+            delete(LineAutopilotLog).where(LineAutopilotLog.created_at < now_jst() - timedelta(days=days))
+        )
+        await db.commit()
+    if result.rowcount:
+        logger.info("deleted %d LINE autopilot logs (>%d days)", result.rowcount, days)
+
+
+async def send_line_reminders():
+    """明日の予約のリマインドを LINE で送る（正解 N3）"""
+    from app.services.line_reminder import send_due_reminders
+
+    try:
+        await send_due_reminders()
+    except Exception:
+        logger.exception("LINE reminder job failed")
+
+
 def start_hold_expiration_job():
+    from app.services.line_reminder import RUN_HOUR, RUN_MINUTES
+
     scheduler.add_job(expire_holds, "interval", minutes=1, id="hold_expiration")
     scheduler.add_job(expire_chat_sessions, "interval", minutes=10, id="chat_session_expiration")
     scheduler.add_job(
@@ -452,6 +480,19 @@ def start_hold_expiration_job():
         coalesce=True,
     )
     scheduler.add_job(cleanup_processed_line_events, "cron", hour=4, minute=0, id="line_webhook_events_cleanup")
+    scheduler.add_job(cleanup_line_autopilot_logs, "cron", hour=4, minute=10, timezone=JST, id="line_autopilot_logs_cleanup")
+    # サーバーの時計は日本時間とは限らないので、時刻の帯を付ける。少し遅れても、その回を飛ばさない
+    scheduler.add_job(
+        send_line_reminders,
+        "cron",
+        hour=RUN_HOUR,
+        minute=RUN_MINUTES,
+        timezone=JST,
+        id="line_reminder",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=300,
+    )
     # HP未転記リマインドは1日2回に抑制: 朝一(最優先・本日分のみ)と午後(1週間分・低優先度)
     scheduler.add_job(check_hotpepper_unsynced_urgent_morning, "cron", hour=8, minute=30, id="hotpepper_urgent_morning")
     scheduler.add_job(check_hotpepper_unsynced_weekly, "cron", hour=15, minute=0, id="hotpepper_weekly_reminder")
