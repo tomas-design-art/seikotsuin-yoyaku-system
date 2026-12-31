@@ -6,7 +6,8 @@
     下書き・確認・候補・待ちの種類はそのまま残し、分からない返事の回数に数えない（原則6・Q28・Q34）
   - スタンプ：確認（はい／いいえ）を待っているときは同じ確認を1回だけ出し直し、続いたら返信せずに待つ（Q34・原則4）。
     それ以外（候補・質問・入力待ち・何も進んでいないとき）は返信しない（Q28・Q29）
-  - 自動予約の対象でない人には何もしない（A8）
+  - 自動予約の対象でない人の画像には何もしない（A8）。スタンプからは本人確認を始める（A15・test_line_hello_entry_real_db.py）。
+    入口を合言葉だけに戻したときは、どちらにも何もしない
 Claude Code が決めたこと：
   - ボタンのある確認・候補の最中は、一言のあとに同じ質問をボタンごと付け直す（患者さんが何か送った時点で
     LINE の画面からボタンが消えるため）。ボタンの無い質問の最中は一言だけ
@@ -489,9 +490,10 @@ async def test_a_sticker_after_the_conversation_expired_gets_no_reply_and_the_ne
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ROUTES + ["all"])
-@pytest.mark.parametrize("kind", ["image", "sticker"])
-async def test_someone_not_on_autopilot_gets_nothing(kind, route, monkeypatch):
+@pytest.mark.parametrize("kind, open_to_all", [("image", True), ("image", False), ("sticker", False)])
+async def test_someone_not_on_autopilot_gets_nothing(kind, open_to_all, route, monkeypatch):
     async with clinic() as (sessions, _ids):
+        monkeypatch.setattr(line.settings, "line_autopilot_open_to_all", open_to_all)
         monkeypatch.setattr(autopilot_log, "ENABLED", True)
         monkeypatch.setattr(autopilot_log, "session_factory", lambda: sessions)
         stranger, linked = f"U-{uuid4().hex}", f"U-{uuid4().hex}"

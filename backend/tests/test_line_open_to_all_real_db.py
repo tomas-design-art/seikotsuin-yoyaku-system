@@ -2,7 +2,8 @@
 
 オーナーの判断 2026-12-31：2027-01-01 から、合言葉なしで患者さん全員に公開する。
   - 予約の話を送ってきた人は、合言葉なしで本人確認から始める。そのとき言われた希望は覚えて、本人確認のあとに受ける（Q32）
-  - 予約の話でなければ、つながっていない人には何もしない（A8）。スタッフが止めた人にも何もしない（A12・test_line_staff_stop_real_db.py）
+  - 予約の話でない1通からも本人確認を始める（A15・test_line_hello_entry_real_db.py）。遅れる・向かっている連絡、画像、友だち追加、
+    古いボタンには何もしない（A8）。スタッフが止めた人にも何もしない（A12・test_line_staff_stop_real_db.py）
   - 本人確認の途中で日付が変わった人：予約の話なら最初から、氏名・電話番号・生年月日が届けば入力として受ける。ほかは何もしない
   - 入口だけを合言葉に戻せる（LINE_AUTOPILOT_OPEN_TO_ALL=false）。全部止めるのは LINE_AUTOPILOT_ENABLED=false
 受け口は /webhook から通す。
@@ -232,18 +233,13 @@ async def test_a_second_try_after_giving_up_starts_again():
     assert context.get("setup_wish_text") == "木曜日の15時でお願いします"
 
 
-# ─── 予約の話でなければ、つながっていない人には何もしない（A8） ───
+# ─── 来院の連絡・画像・友だち追加・古いボタンには、つながっていない人には何もしない（A8） ───
 
 
 LEFT_TO_THE_STAFF = {
-    "thanks": ("text", "ありがとうございました"),
-    "parking": ("text", "駐車場はありますか？"),
     "late": ("text", "すみません、10分遅れます"),
     "coming": ("text", "今から行きます"),
-    "pain": ("text", "腰が痛いです"),
-    "hello": ("text", "こんにちは"),
     "image": ("image", ""),
-    "sticker": ("sticker", ""),
     "follow": ("follow", ""),
     "old_button": ("button", "action=confirm&form=booking&answer=yes"),
 }
@@ -252,7 +248,7 @@ LEFT_TO_THE_STAFF = {
 @ALL_ROUTES
 @pytest.mark.parametrize("way", list(LEFT_TO_THE_STAFF))
 @pytest.mark.asyncio
-async def test_everything_else_from_a_stranger_is_left_to_the_staff(recording_on, way, rollout):
+async def test_news_of_arrival_and_pictures_from_a_stranger_are_left_to_the_staff(recording_on, way, rollout):
     async with clinic() as (sessions, _ids):
         recording_on(sessions)
         world = await deliver(sessions, event(_uid(), *LEFT_TO_THE_STAFF[way]), rollout=rollout)

@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     cors_origins: str = ""  # カンマ区切りで追加のCORSオリジンを指定
     environment: str = "development"  # development | production
     line_autopilot_enabled: bool = False  # True: setup完了済み患者だけLINE自動応答を許可
-    # 合言葉なしで、予約の話をした人全員に本人確認を始める（正解 A14）。False にすると、入口だけ合言葉に戻る
+    # 合言葉なしで、LINE を送ってきた人全員に本人確認を始める（正解 A14・A15）。False にすると、入口だけ合言葉に戻る
     line_autopilot_open_to_all: bool = True
     # 予約の前の日の17時ごろに送るリマインド（正解 N3）。False にすると、全員分を止める
     line_reminder_enabled: bool = True

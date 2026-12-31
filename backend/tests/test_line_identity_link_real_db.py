@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.api import line
 from app.models.patient import Patient
 from tests.test_line_change_cancel_real_db import _set_state, clinic
 from tests.test_line_confirm_and_buttons_real_db import _text, say
@@ -74,12 +75,13 @@ async def test_the_first_line_keeps_working_after_someone_else_tried(way):
     async with clinic() as (sessions, _ids):
         first, second = f"U-{uuid4().hex}", f"U-{uuid4().hex}"
         await _registered(sessions, first, enabled=True)
+        await say(sessions, second, line.AUTOPILOT_SETUP_KEYWORD, OTHER)
         await _identify(sessions, second, way)
         kept, _ = await say(sessions, first, "営業時間を教えてください", {"intent": "question"})
         silent, _ = await say(sessions, second, "営業時間を教えてください", {"intent": "question"})
 
     assert kept
-    assert silent == [], "結び付いていない人には何もしない（A8）"
+    assert silent == [], "医院への電話を案内したばかりの人に、また名前と電話番号を聞いた（A13・A15）"
 
 
 @BOTH_WAYS

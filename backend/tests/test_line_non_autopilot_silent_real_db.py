@@ -12,9 +12,9 @@ SHADOW_MODE を false にするだけだと、自動予約でない人が古い�
 シャドーの記録も、自動予約の記録も、通知も作らない。処理が例外で止まったときの謝罪も送らない。
 自動予約の人と、合言葉で本人確認を始めた人（登録の途中の人を含む）だけが、これまでどおり返事を受ける。
 
-2027-01-01 からは、予約の話をした人にも、合言葉なしで本人確認を始める（正解 A14。test_line_open_to_all_real_db.py）。
-ここで固定するのは、それ以外の1通には今までどおり何もしないことと、入口を合言葉だけに戻したとき
-（LINE_AUTOPILOT_OPEN_TO_ALL=false）に、予約の話にも何もしないこと。
+2027-01-01 からは、LINE を送ってきた人にも、合言葉なしで本人確認を始める（正解 A14・A15。test_line_open_to_all_real_db.py・
+test_line_hello_entry_real_db.py）。ここで固定するのは、遅れる連絡には今までどおり何もしないことと、入口を合言葉だけに戻したとき
+（LINE_AUTOPILOT_OPEN_TO_ALL=false）に、どの1通にも何もしないこと。
 """
 from __future__ import annotations
 
@@ -123,9 +123,10 @@ def recording_on(monkeypatch):
 # ─── 自動予約の人以外 ───
 
 
-# 予約の話でない1通と、入口を合言葉だけに戻したときの予約の話
+# 来院の連絡と、入口を合言葉だけに戻したときの1通
 SILENT = pytest.mark.parametrize("text, open_to_all", [
-    ("ありがとうございました", True), ("駐車場はありますか？", True), ("すみません、10分遅れます", True),
+    ("すみません、10分遅れます", True),
+    ("ありがとうございました", False), ("駐車場はありますか？", False),
     ("明日の10時に予約したいです", False), ("来週の火曜日は空いてますか？", False), ("予約/変更", False),
 ])
 
@@ -174,12 +175,14 @@ async def test_a_button_from_someone_without_autopilot_does_nothing(recording_on
 
 @pytest.mark.asyncio
 async def test_the_keyword_in_the_middle_of_a_sentence_leaves_no_record(recording_on):
-    """合言葉は、それだけを送ったときだけ本人確認の始まり。文の途中に合言葉が入っているだけの人には
+    """入口を合言葉だけに戻したとき：合言葉は、それだけを送ったときだけ本人確認の始まり。文の途中に合言葉が入っているだけの人には
     返事をしないので、自動予約の記録にも残さない（返事は無いのに原文だけ残っていた・2026-10-18 のレビュー）。"""
     async with clinic() as (sessions, _ids):
         recording_on(sessions)
         uid = f"U-{uuid4().hex}"
-        result = await _deliver(sessions, _text_event(uid, f"{line.AUTOPILOT_SETUP_KEYWORD} のことで質問です"))
+        result = await _deliver(
+            sessions, _text_event(uid, f"{line.AUTOPILOT_SETUP_KEYWORD} のことで質問です"), open_to_all=False
+        )
         left = await _left_behind(sessions, uid)
 
     _assert_nothing_happened(result, left)

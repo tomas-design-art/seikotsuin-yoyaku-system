@@ -1,8 +1,9 @@
 """LINE自動予約：全員用の入口で、最初の1通が予約の話かどうかの見分け（正解 A14・02_穴の一覧「合言葉なしの入口」）。
 
 決めごと：
-  - 合言葉なしで受け始めるのは、予約の話のときだけ：予約したい・空きを知りたい・日にちと時刻を言っている・今ある予約の確認・変更・取消
-  - お礼・了解・遅れる連絡・着いた連絡・体調や料金だけの質問には何もしない（今までどおり、スタッフが手で返す）
+  - 希望として覚えて本人確認のあとに受けるのは、予約の話のときだけ：予約したい・空きを知りたい・日にちと時刻を言っている・
+    今ある予約の確認・変更・取消
+  - お礼・了解・体調や料金だけの質問からも本人確認は始める（正解 A15・test_line_hello_entry_real_db.py）が、予約の希望としては受けない
   - 見分けるのはプログラムだけ。見分けるために、まだつながっていない人の文を AI に送らない
 DB も AI も使わない。
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from app.api import line
+from app.services import line_entry
 
 PEOPLE, MENUS = ["時田", "上田"], ["保険診療", "自費診療"]
 
@@ -103,8 +105,41 @@ def test_talk_about_a_booking_starts_the_conversation(text):
 
 
 @pytest.mark.parametrize("text", NOT_BOOKING)
-def test_everything_else_is_left_to_the_staff(text):
+def test_everything_else_is_not_taken_as_a_booking_wish(text):
     assert not _starts(text)
+
+
+# 登録を頼む・登録のしかたを尋ねる文。お名前と電話番号に続けて聞かない間（正解 A15）も、黙らずに受ける
+ASKS_TO_REGISTER = [
+    "登録したいです", "登録お願いします", "連携お願いします", "連携したい", "登録できますか？", "登録はどうすればいいですか？", "登録方法を教えてください",
+    "名前と電話番号を送ればいいですか？", "お名前と番号を書いたらいいんですか",
+]
+ASKS_HOW = ["どうすればいいですか？", "何を送ればいいですか？", "どうやったらいいですか"]
+NOT_ASKS_TO_REGISTER = [
+    "はい", "了解です", "ありがとうございます", "よろしくお願いします", "10時で大丈夫です", "登録しました", "登録しません", "登録は不要です", "登録しなくてもいいですか？",
+    "領収書の登録番号を教えてください", "保険証の登録をお願いします", "駐車場はありますか？", "腰が痛いです", "10分遅れます", "",
+]
+
+
+@pytest.mark.parametrize("text", ASKS_TO_REGISTER)
+def test_asking_to_register_is_told_apart(text):
+    assert line_entry.asks_to_register(text, just_asked=False)
+    assert not line_entry.wants_answer_later(text), "登録のしかたは、確認のあとに答える質問ではない"
+
+
+def test_a_question_about_someone_else_is_still_answered_later():
+    assert line_entry.wants_answer_later("家族も登録できますか？")
+
+
+@pytest.mark.parametrize("text", ASKS_HOW)
+def test_asking_how_is_about_the_registration_only_right_after_it_was_asked(text):
+    assert line_entry.asks_to_register(text, just_asked=True)
+    assert not line_entry.asks_to_register(text, just_asked=False)
+
+
+@pytest.mark.parametrize("text", NOT_ASKS_TO_REGISTER)
+def test_other_messages_do_not_ask_to_register(text):
+    assert not line_entry.asks_to_register(text, just_asked=True)
 
 
 def test_the_two_lists_do_not_overlap():

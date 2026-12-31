@@ -1360,20 +1360,28 @@ class _SetupEntry(Enum):
 
     GOING = "going"  # 合言葉、または本人確認の途中
     START = "start"  # 予約の話。ここから本人確認を始める（正解 A14）
+    HELLO = "hello"  # 予約の話でない1通（お知らせへの返事など）。ここからも本人確認を始める（正解 A15）
     AGAIN = "again"  # 日付が変わった途中の人の、入力の続き。はじめから聞き直す
 
 
 # はじめて受ける1通への最初の一言。日付が変わった人には、なぜもう一度聞くかを言う（Claude Code が決めたこと）
 _SETUP_OPENINGS = {
     _SetupEntry.START: "ご連絡ありがとうございます。COCO整骨院の自動受付です。\n",
+    _SetupEntry.HELLO: (
+        "ご連絡ありがとうございます。COCO整骨院の自動受付です。\n"
+        "LINEでご予約・変更・キャンセルができるようになりました。先にお名前と電話番号を登録していただくと、次のご予約がすぐに取れます。\n"
+    ),
     _SetupEntry.AGAIN: "日付が変わったため、ご本人の確認をはじめからお願いします。\n",
 }
+# お名前と電話番号を最後に聞いた日と、その始まり方。予約の話でない文に、続けて聞かないために残す（正解 A15）
+_SETUP_ASKED_KEY = "setup_asked"
+_SETUP_ASK_AGAIN_AFTER = timedelta(days=30)
 
 
-async def _setup_entry(db: AsyncSession, user_id: str, text: str | None) -> _SetupEntry | None:
+async def _setup_entry(db: AsyncSession, user_id: str, text: str | None, *, sticker: bool = False) -> _SetupEntry | None:
     """自動予約とつながっていない人の1通を受けるか。受けないとき（None）は、返信も記録もしない。会話の状態は読むだけで作らない。
 
-    text は文字の1通。画像・スタンプは None（本人確認の途中なら受けるが、始まりにはしない）。
+    text は文字の1通。文字でないものは None（本人確認の途中なら受ける。始まりにするのはスタンプだけ・正解 A15）。
     """
     if (text or "").strip() == AUTOPILOT_SETUP_KEYWORD:
         return _SetupEntry.GOING
@@ -1382,12 +1390,57 @@ async def _setup_entry(db: AsyncSession, user_id: str, text: str | None) -> _Set
     if settings.line_autopilot_open_to_all is not True:
         return _SetupEntry.GOING if in_setup else None
     if in_setup and not _conversation_is_expired(state):
-        return _SetupEntry.GOING
+        chats = (
+            text and _only_answered_hello(state) and not _split_setup_phone(text)[0]
+            and (line_entry.needs_no_answer(text) or _only_tells_arrival(text))
+        )
+        return None if chats and not _says_only_stop_procedure(text) else _SetupEntry.GOING
     if not text:
-        return None
-    if _talks_about_booking(text, practitioners=await _practitioner_names(db), menus=await _setup_menu_names(db)):
+        return _SetupEntry.HELLO if sticker and not _asked_identity_recently(state) else None
+    people, menus = await _practitioner_names(db), await _setup_menu_names(db)
+    if _talks_about_booking(text, practitioners=people, menus=menus):
         return _SetupEntry.START
-    return _SetupEntry.AGAIN if in_setup and _continues_identity_input(text, state["mode"]) else None
+    if in_setup and _continues_identity_input(text, state["mode"]):
+        return _SetupEntry.AGAIN
+    if _split_setup_phone(text)[0] and _name_in_first_message(text, practitioners=people, menus=menus):
+        return _SetupEntry.HELLO  # お名前と電話番号がそろった文は、いつ届いても受ける
+    if line_entry.asks_to_register(text, just_asked=in_setup):
+        return _SetupEntry.HELLO
+    if _asked_identity_recently(state) or _only_tells_arrival(text) or line_entry.declines(text):
+        return None
+    return _SetupEntry.HELLO
+
+
+def _asked_identity_recently(state: dict) -> bool:
+    asked = (state.get("context_data") or {}).get(_SETUP_ASKED_KEY) or {}
+    try:
+        return now_jst().date() - date.fromisoformat(str(asked.get("on"))) < _SETUP_ASK_AGAIN_AFTER
+    except ValueError:
+        return False
+
+
+def _only_answered_hello(state: dict) -> bool:
+    """予約の話でない1通から始まり、まだお名前も電話番号も希望も受け取っていないか。"""
+    context, draft = state.get("context_data") or {}, state.get("draft") or {}
+    return (
+        state["mode"] == "autopilot_setup_name_phone"
+        and (context.get(_SETUP_ASKED_KEY) or {}).get("entry") == _SetupEntry.HELLO.value
+        and not (draft.get("setup_name") or draft.get("setup_phone") or context.get(_SETUP_WISH_KEY))
+    )
+
+
+async def _start_identity_check(db: AsyncSession, user_id: str, opening: _SetupEntry) -> None:
+    """合言葉なしの本人確認を始める。前の会話の下書き・前の日の希望は持ち込まない。"""
+    asked = (await peek_user_state(db, user_id))["context_data"].get(_SETUP_ASKED_KEY) or {}
+    entry = asked.get("entry") if opening is _SetupEntry.AGAIN and asked.get("entry") else opening.value
+    await reset_user_conversation(db, user_id, mode="autopilot_setup_name_phone", reason=f"setup_{opening.value}")
+    await _forget_identity_progress(db, user_id)
+    await _remember_identity_was_asked(db, user_id, entry)
+    clear_debounce(user_id)
+
+
+async def _remember_identity_was_asked(db: AsyncSession, user_id: str, entry: str) -> None:
+    await set_context_value(db, user_id, _SETUP_ASKED_KEY, {"on": now_jst().date().isoformat(), "entry": entry})
 
 
 def _continues_identity_input(text: str, mode: str | None) -> bool:
@@ -1399,7 +1452,8 @@ def _continues_identity_input(text: str, mode: str | None) -> bool:
         return True
     rest = re.sub(r"\s+", "", line_entry.without_courtesies(text))
     name = (written_name(text, with_phone=False) or "").replace(" ", "")
-    return bool(name) and rest in {name, f"{name}です"}
+    says_name = rf"(?:(?:お?名前|氏名|名字|私|わたし)(?:は|:)?)?{re.escape(name)}(?:です|と(?:申|もう)します|と(?:言|い)います)?"
+    return bool(name) and re.fullmatch(says_name, rest) is not None
 
 
 def _autopilot_is_globally_enabled() -> bool:
@@ -1567,8 +1621,9 @@ async def _complete_autopilot_setup(
     await set_user_mode(db, user_id, "idle")
     await _forget_identity_progress(db, user_id)
     done = "LINE連携が完了しました。"
-    if newcomer:
-        # 初回の人（正解 Q33・P38 A01）。「いつもの」は内容が無いことを伝える。日時などの希望が無ければ、日時を聞く
+    if newcomer and (wish or (context.get(_SETUP_ASKED_KEY) or {}).get("entry") != _SetupEntry.HELLO.value):
+        # 初回の人（正解 Q33・P38 A01）。「いつもの」は内容が無いことを伝える。日時などの希望が無ければ、日時を聞く。
+        # 予約の話をしていない人（お知らせへの返事から始めた人）には聞かず、完了の返信で終える（正解 A15）
         if wish and setup_wish.ASKS_PREVIOUS_VISIT.search(wish):
             done += "\n初めてのご利用のため、「いつもの」の内容の登録はございません。"
             wish = setup_wish.without_previous_visit(wish)
@@ -10836,6 +10891,22 @@ def _talks_about_booking(text: str | None, *, practitioners: Iterable[str], menu
     )
 
 
+def _only_tells_arrival(text: str | None) -> bool:
+    rest = line_entry.without_courtesies(text)
+    return line_entry.only_tells_arrival(
+        rest, tells_arrival=_is_late_notice(rest) or _tells_early_arrival(rest) or _tells_expected_arrival(rest)
+    )
+
+
+def _name_in_first_message(text: str, *, practitioners: Iterable[str], menus: Iterable[str]) -> str | None:
+    """はじめの1通に書かれたお名前（正解 A15）。ふだんの返事の言葉（「了解です」）は、お名前と読まない。"""
+    phone, body = _split_setup_phone(text)
+    _reading, _birth_date, body = _split_reading_and_birth_date(body)
+    said = setup_wish.read_setup_message(body, practitioners=practitioners, menus=menus)
+    # 「スミス ジョン 090-…」。電話番号のほかには名前だけのとき
+    return extract_full_name(said.name) if said.name else (written_name(body, with_phone=True) if phone else None)
+
+
 async def _setup_menu_names(db: AsyncSession) -> list[str]:
     menus = (await db.execute(select(Menu).where(Menu.is_active == True))).scalars().all()  # noqa: E712
     return [menu.name for menu in menus if menu.name and not is_channel_menu_name(menu.name)]
@@ -10931,6 +11002,24 @@ class _SetupTurn(NamedTuple):
 
 
 _NO_SETUP_TURN = _SetupTurn("", None, frozenset(), None)
+_ANSWERS_AFTER_IDENTITY = "ご本人の確認が済みましたら、続けてご案内します。\n"
+
+
+async def _receive_hello(db: AsyncSession, *, user_id: str, text: str) -> _SetupTurn:
+    """予約の話でない始まりの1通（正解 A15）。お名前・電話番号は受け取る。症状・質問・頼みごとは文ごと覚え、本人確認のあとに答える。
+
+    それ以外は、予約の希望としては覚えない（「10時で大丈夫です」を希望として受けると、二重の予約になる）。
+    """
+    people, menus = await _practitioner_names(db), await _setup_menu_names(db)
+    _phone, body = _split_setup_phone(text)
+    _reading, _birth_date, body = _split_reading_and_birth_date(body)
+    lead = ""
+    if line_entry.wants_answer_later(body) and party_request.read_party_request(body) != party_request.OTHER_PERSON:
+        said = setup_wish.read_setup_message(body, practitioners=people, menus=menus).said
+        await set_context_value(db, user_id, _SETUP_WISH_KEY, (said or body.strip())[:200])
+        await set_context_value(db, user_id, _SETUP_WISH_ON_KEY, now_jst().date().isoformat())
+        lead = _ANSWERS_AFTER_IDENTITY
+    return _SetupTurn(lead, None, frozenset(), _name_in_first_message(text, practitioners=people, menus=menus))
 
 
 async def _receive_setup_wish(
@@ -10992,7 +11081,7 @@ async def _receive_setup_wish(
         elif setup_wish.USUAL in kinds and kinds <= {setup_wish.USUAL, setup_wish.BOOKING}:
             lead += "「いつもの」のご希望を承りました。本人確認が済みましたら、続けてご案内します。\n"
         elif asks_first:
-            lead += "ご本人の確認が済みましたら、続けてご案内します。\n"
+            lead += _ANSWERS_AFTER_IDENTITY
         elif kinds - {setup_wish.PARTY, setup_wish.BOOKING} or setup_wish.PARTY not in kinds:
             lead += "ご希望を承りました。本人確認が済みましたら、空きを確かめてお取りします。\n"
         if setup_wish.PARTY in kinds:
@@ -11097,7 +11186,7 @@ async def _handle_autopilot_setup_message(
     state: dict,
     opening: _SetupEntry | None = None,
 ) -> bool:
-    """氏名単独照合を行わないLINE連携セットアップ。合言葉か、予約の話（opening＝その始まりの1通・正解 A14）で始まる。"""
+    """氏名単独照合を行わないLINE連携セットアップ。合言葉か、合言葉なしの始まりの1通（opening・正解 A14・A15）で始まる。"""
     mode = state.get("mode")
     draft = state.get("draft") or {}
 
@@ -11105,6 +11194,7 @@ async def _handle_autopilot_setup_message(
         await reset_user_conversation(db, user_id, mode="autopilot_setup_name_phone", reason="setup_started")
         await set_context_value(db, user_id, _SETUP_WISH_KEY, None)
         await set_context_value(db, user_id, _SETUP_WISH_ON_KEY, None)
+        await _remember_identity_was_asked(db, user_id, _SetupEntry.GOING.value)
         clear_debounce(user_id)
         await _reply_setup_start(reply_token, "ご利用ありがとうございます。")
         return True
@@ -11128,7 +11218,9 @@ async def _handle_autopilot_setup_message(
     # 「やり直したい」「間違えました」があるときだけ、先にやり直しかを確かめる
     asks_to_retype = not opening and bool(_ASKS_TO_RETYPE.search(text or ""))
     turn = _NO_SETUP_TURN
-    if not agrees and not asks_to_retype:
+    if opening is _SetupEntry.HELLO:
+        turn = await _receive_hello(db, user_id=user_id, text=text)
+    elif not agrees and not asks_to_retype:
         turn = await _receive_setup_wish(
             db, user_id=user_id, text=text, mode=mode, draft=draft, context=context, opening=bool(opening)
         )
@@ -14689,8 +14781,8 @@ async def _handle_text_message(event: dict, db: AsyncSession):
     if not user_id:
         return
 
-    # 返事をするのは、自動予約の人・本人確認の途中の人と、予約の話をした人（ここから本人確認を始める・正解 A14）。
-    # それ以外の1通には何もしない（返信・AI・プロフィールの取得・会話の状態・記録・通知なし）。
+    # 返事をするのは、自動予約の人・本人確認の途中の人と、合言葉なしの始まりの1通（ここから本人確認を始める・正解 A14・A15）。
+    # それ以外の1通（遅れる連絡・聞いたばかりの人のお礼など）には何もしない（返信・AI・プロフィールの取得・会話の状態・記録・通知なし）。
     # スタッフが公式アカウントの画面から手で返す。シャドーモードはここで閉じた（オーナー 2026-10-17）。
     # 全体のスイッチを切ったときも同じで、古い自動返信には落ちない。
     if not _autopilot_is_globally_enabled():
@@ -14703,10 +14795,7 @@ async def _handle_text_message(event: dict, db: AsyncSession):
     _ANSWERING_THIS_EVENT.set(True)
     opening = entry if entry in _SETUP_OPENINGS else None
     if opening:
-        # 前の会話の下書き・前の日の希望は持ち込まない
-        await reset_user_conversation(db, user_id, mode="autopilot_setup_name_phone", reason=f"setup_{opening.value}")
-        await _forget_identity_progress(db, user_id)
-        clear_debounce(user_id)
+        await _start_identity_check(db, user_id, opening)
 
     user_state = await get_user_state(db, user_id)
     if "context_data" in user_state:
@@ -20455,7 +20544,8 @@ async def _handle_non_text_message(event: dict, db: AsyncSession) -> None:
     """文字でない受信。相手は文字のときと同じ（それ以外の人には何もしない・A8）。
     下書き・確認・候補・待ちの種類は動かさず、分からない返事の回数にも数えない。
 
-    - スタンプ：確認を待っているときは同じ確認を1回だけ出し直し、続いたら返信せずに待つ（Q34）。ほかは返信しない（Q28・Q29）
+    - スタンプ：確認を待っているときは同じ確認を1回だけ出し直し、続いたら返信せずに待つ（Q34）。ほかは返信しない（Q28・Q29）。
+      まだつながっていない人のスタンプ（お知らせへの返事に多い）からは、本人確認を始める（A15）
     - そのほか：文字で送ってほしい旨を一言返す（原則6・Q28。決まった文）。続けて届いた分には返さない
     - 期限の切れた会話（Q43）は出し直さず、触らない。次の文が「時間がたった」の案内を受ける
 
@@ -20468,12 +20558,21 @@ async def _handle_non_text_message(event: dict, db: AsyncSession) -> None:
     patient = await _find_line_patient(db, user_id)
     state = await peek_user_state(db, user_id, wait_for_turn=True)
     mode, context = state["mode"], state["context_data"]
-    if not (patient and patient.line_autopilot_enabled) and await _setup_entry(db, user_id, None) is None:
-        return
+    message = event.get("message") or {}
+    if not (patient and patient.line_autopilot_enabled):
+        entry = await _setup_entry(db, user_id, None, sticker=message.get("type") == "sticker")
+        if entry is None:
+            return
+        if entry is _SetupEntry.HELLO:
+            _ANSWERING_THIS_EVENT.set(True)
+            await _start_identity_check(db, user_id, entry)
+            await _reply_identity_question(
+                event.get("replyToken"), mode="autopilot_setup_name_phone", draft={}, lead=_SETUP_OPENINGS[entry], first=True
+            )
+            return
     if mode == "manual" and _stopped_by_staff(context):
         return
 
-    message = event.get("message") or {}
     in_progress = mode in _AUTOPILOT_SETUP_MODES | _AUTOPILOT_BOOKING_MODES and not _conversation_is_expired(state)
     question = _last_prompt_with_buttons(state)
     if message.get("type") == "sticker":
@@ -20532,10 +20631,11 @@ async def _notify_webhook_failure(event: dict, error: Exception) -> None:
 
 
 async def _is_setup_turn(event: dict, db: AsyncSession, text: str | None, mode: str | None) -> bool:
-    """自動予約とつながっていない人の1通を、記録に残すか。受ける1通だけ（受け口と同じ判定・正解 A8・A14）。"""
+    """自動予約とつながっていない人の1通を、記録に残すか。受ける1通だけ（受け口と同じ判定・正解 A8・A14・A15）。"""
     if event.get("type") == "postback":
         return mode in _AUTOPILOT_SETUP_MODES
-    return await _setup_entry(db, (event.get("source") or {}).get("userId"), text) is not None
+    sticker = (event.get("message") or {}).get("type") == "sticker"
+    return await _setup_entry(db, (event.get("source") or {}).get("userId"), text, sticker=sticker) is not None
 
 
 async def _dispatch_line_event(event: dict, db: AsyncSession) -> None:
@@ -20558,6 +20658,9 @@ async def _dispatch_line_event(event: dict, db: AsyncSession) -> None:
     try:
         # 全体のスイッチを切ったら、記録も含めて何もしない（正解 A8）
         if not _autopilot_is_globally_enabled():
+            return
+        # グループのトークには何もしない。名前・電話番号・予約の内容を、ほかの人も見ている所でやり取りしない（正解 A15）
+        if (event.get("source") or {}).get("type") in {"group", "room"}:
             return
         # スタッフが自動の返事を止めた患者さんの LINE にも、何もしない（正解 A12・CD65）。どの受け方でも、処理する時点で決める
         if await is_stopped_line(db, (event.get("source") or {}).get("userId")):

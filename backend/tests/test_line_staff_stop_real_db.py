@@ -323,7 +323,7 @@ async def test_stopping_works_at_once_even_while_a_message_is_being_answered():
 
 @pytest.mark.parametrize(
     "button, text",
-    [(STOP, "明日の10時に予約したいです"), (STOP, "ありがとうございました"), ("line-unlink", "ありがとうございました")],
+    [(STOP, "明日の10時に予約したいです"), (STOP, "ありがとうございました"), ("line-unlink", "すみません、10分遅れます")],
 )
 @pytest.mark.asyncio
 async def test_a_message_waiting_in_the_inbox_is_dropped_when_the_staff_acts_before_it_is_handled(button, text):
