@@ -35,7 +35,7 @@ from tests.test_line_staff_stop_real_db import (
 )
 
 _ = recording_on  # fixture
-GREETING = "LINEでご予約・変更・キャンセルができるようになりました"
+GREETING = "LINEでご予約・変更・キャンセルがいつでもできるようになりました"
 LINKED = "LINE連携が完了しました"
 AFTERWARDS = "ご本人の確認が済みましたら、続けてご案内します"
 
