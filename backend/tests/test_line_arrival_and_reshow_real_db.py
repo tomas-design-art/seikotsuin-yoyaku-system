@@ -20,7 +20,7 @@ from app.services.clinic_context import build_price_guidance_message
 from app.services.line_facts import classify_question
 from app.utils.datetime_jst import JST
 from tests.test_line_change_buttons_real_db import ENTRY_CHOICES, MENU_KINDS, _reserve
-from tests.test_line_change_cancel_real_db import _buttons, _day, _patient, _set_state, clinic
+from tests.test_line_change_cancel_real_db import YES, _buttons, _day, _patient, _set_state, clinic
 from tests.test_line_confirm_and_buttons_real_db import _text, press, say
 from tests.test_line_e2e_findings_real_db import _usual_patient
 from tests.test_line_menu_real_db import _reservations
@@ -339,9 +339,11 @@ async def test_the_entry_question_is_not_brought_back_after_another_reply_or_on_
             await db.commit()
         next_day = await _price(sessions, uid)
         await say(sessions, uid, "予約/変更", {"intent": "new"})
-        await say(sessions, uid, "予定どおり伺います", {**OTHER, "attendance": "ok"})
+        await say(sessions, uid, "予約をキャンセルしたいです", {"intent": "cancel"})
+        another, _ = await say(sessions, uid, "はい", YES)
         after_another = await _price(sessions, uid)
 
+    assert "キャンセルしました" in _text(another)
     assert len(next_day) == len(after_another) == 1 and not _buttons(next_day) and not _buttons(after_another)
 
 

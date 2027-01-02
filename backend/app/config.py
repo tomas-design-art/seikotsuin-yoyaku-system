@@ -52,6 +52,12 @@ class Settings(BaseSettings):
     cors_origins: str = ""  # カンマ区切りで追加のCORSオリジンを指定
     environment: str = "development"  # development | production
     line_autopilot_enabled: bool = False  # True: setup完了済み患者だけLINE自動応答を許可
+    # 合言葉なしで、LINE を送ってきた人全員に本人確認を始める（正解 A14・A15）。False にすると、入口だけ合言葉に戻る
+    line_autopilot_open_to_all: bool = True
+    # 予約の前の日の17時ごろに送るリマインド（正解 N3）。False にすると、全員分を止める
+    line_reminder_enabled: bool = True
+    # LINE自動予約の会話の記録（患者さんの文がそのまま入る）を残す日数。0 以下なら消さない
+    line_autopilot_log_retention_days: int = 90
     line_inbox_rollout: Literal["legacy", "autopilot", "all"] = "legacy"
     # API の入口の鍵（app/middlewares/api_access.py）。open＝今まで通り／report＝通すが記録／enforce＝断る
     api_access_mode: Literal["open", "report", "enforce"] = "open"

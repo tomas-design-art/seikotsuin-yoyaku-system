@@ -11,7 +11,7 @@ from app.models.patient import Patient
 from app.models.reservation import Reservation
 from app.schemas.patient import (
     PatientCreate, PatientUpdate, PatientResponse, PatientPageResponse,
-    CandidateQuery, CandidateResponse, PatientPurgeRequest, _normalize_phone, build_name,
+    CandidateQuery, CandidateResponse, LineReminderSetting, PatientPurgeRequest, _normalize_phone, build_name,
 )
 from app.services import line_autopilot_stop
 from app.services.patient_match import _generate_patient_number
@@ -325,6 +325,25 @@ async def resume_line_autopilot(
     await db.commit()
     await db.refresh(patient)
     await _safe_log_action(db, x_operator, "RESUME_LINE_AUTOPILOT", patient_id)
+    return patient
+
+
+@router.put("/{patient_id}/line-reminder", response_model=PatientResponse)
+async def set_line_reminder(
+    patient_id: int,
+    data: LineReminderSetting,
+    db: AsyncSession = Depends(get_db),
+    _auth: dict = Depends(require_staff),
+    x_operator: Optional[str] = Header(None, alias="X-Operator"),
+):
+    """予約の前の日の LINE リマインドを、この患者さんに送るか（正解 N4）。設定は患者さんに付くので、連携を外しても残る"""
+    patient = await _patient_for_line_action(db, patient_id, needs_line=False)
+    if patient.line_reminder_enabled == data.enabled:
+        return patient
+    patient.line_reminder_enabled = data.enabled
+    await db.commit()
+    await db.refresh(patient)
+    await _safe_log_action(db, x_operator, "LINE_REMINDER_ON" if data.enabled else "LINE_REMINDER_OFF", patient_id)
     return patient
 
 

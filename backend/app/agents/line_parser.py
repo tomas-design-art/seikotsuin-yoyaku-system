@@ -3,6 +3,7 @@ from datetime import date, timedelta
 import logging
 import json
 import re
+import unicodedata
 from typing import Optional
 
 from app.services.clinic_faq import read_topics, topics_for_prompt
@@ -442,6 +443,32 @@ def _to_iso_date(value: object) -> object:
         return value
 
 
+def _without_the_copied_clock(message: str, parsed: dict) -> dict:
+    """AI が「元の予約の日時」の欄に書き写した、今の日時を外す。
+
+    根拠として渡している「今」を、読み取りの1割あまりで current_date・current_time に入れて返す（2026-12-31 に数えた）。
+    残すと、取消の確認への「はい、12/17と12/18の2件です」が、別の予約の変更の話と読まれる。
+    ちょうど今の時刻を本人が言っている文では外さない。
+    """
+    now = now_jst()
+    copied = next(
+        (
+            at
+            for at in (now - timedelta(minutes=ago) for ago in range(3))
+            if (str(parsed.get("current_date")), str(parsed.get("current_time"))[:5])
+            == (at.date().isoformat(), at.strftime("%H:%M"))
+        ),
+        None,
+    )
+    if copied is None:
+        return parsed
+    said = unicodedata.normalize("NFKC", message or "")
+    if re.search(rf"(?<!\d)0?(?:{copied.hour}|{copied.hour % 12 or 12})\s*[:時]", said):
+        return parsed
+    constraints = [c for c in _normalize_constraints(parsed.get("constraints")) if not c.startswith("current_")]
+    return {**parsed, "current_date": None, "current_time": None, "constraints": constraints}
+
+
 def _normalize_result(parsed: dict, profile_name: str | None, previous: dict | None) -> dict:
     previous = previous or {}
     result = dict(parsed)
@@ -499,14 +526,15 @@ async def parse_line_message(
     if not settings.gemini_api_key:
         return _noted(message, "rule", _normalize_result(fallback, profile_name, previous))
     try:
+        read = await _ai_parse(
+            message,
+            menu_names=menu_names,
+            clinic_context=clinic_context,
+            recent_history=recent_history,
+            conversation_state=conversation_state,
+        )
         result = _normalize_result(
-            await _ai_parse(
-                message,
-                menu_names=menu_names,
-                clinic_context=clinic_context,
-                recent_history=recent_history,
-                conversation_state=conversation_state,
-            ),
+            _without_the_copied_clock(message, read),
             profile_name,
             previous,
         )

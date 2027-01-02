@@ -362,6 +362,13 @@ def test_whether_a_treatment_is_offered_is_not_the_opening_hours(words, category
     ("いつの予約ですか？", "reservation_status"), ("いつのご予約でしたっけ", "reservation_status"), ("それっていつの予約？", "reservation_status"),
     ("何時の予約ですか", "reservation_status"), ("どの予約のことですか？", "reservation_status"), ("何の予約でしょうか", "reservation_status"),
     ("予約はいつですか？", "reservation_status"),
+    # 前の日のお知らせのあとに来やすい、自分の予約の聞き直し（2026-12-31）
+    ("次回はいつでしたっけ？", "reservation_status"), ("次はいつですか？", "reservation_status"),
+    ("次回って何日だっけ", "reservation_status"), ("今度はいつでしたか", "reservation_status"),
+    ("何時からでしたっけ？", "reservation_status"), ("明日って何時でしたっけ？", "reservation_status"),
+    ("明日は何時からだったっけ", "reservation_status"),
+    ("次はいつ空いてますか？", "availability"), ("次回はいつがいいですか？", None),
+    ("明日は何時まででしたっけ？", "business_hours"), ("明日は何時からやってますか？", "business_hours"),
     # これから取る枠の空きの質問は、今までどおり
     ("いつの予約が空いてますか？", "availability"), ("いつの予約なら取れますか？", None), ("どの予約でしたら空いてますか", "availability"),
     ("何時の予約だと空いてますか", "availability"), ("何時の予約ですと空いてますか", "availability"),

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from app.services.confirmation import nomination_at, releases_nomination
 from app.services.line_facts import PRICE_CATEGORY, RESERVATION_STATUS_CATEGORY, classify_question
+from app.services.line_identity_match import EVERYDAY_WORDS
 from app.services.party_request import PARTY as _SAYS_PARTY, read_party_request
 from app.services.spoken_minutes import asked_lengths, without_lengths
 
@@ -70,7 +71,8 @@ _PERSON_TAIL = r"(?:先生|さん|様)?(?:で(?:お願いします)?|に(?:お�
 _NOT_NAME = re.compile(
     r"予約|希望|先生|院長|施術|診療|保険|自費|時間|午前|午後|電話|番号|初診|初回|新規|登録|変更|取消|曜|平日|祝日|土日|週|以降|以外"
     r"|以内|最短|家族|人数|友人|夫婦|親子|名前|氏名|生年|月日|症|痛|腰|肩|治療|整体|矯正|骨盤|相談|料金|担当|女性|男性|至急|本人|確認"
-    r"|事故|捻挫|骨折|打撲|膝|肘|外科|会社|大丈夫|結構|了解|承知"
+    r"|事故|捻挫|骨折|打撲|膝|肘|外科|会社"
+    rf"|{EVERYDAY_WORDS}"
 )
 _DAY_WORDS_ONLY = re.compile(r"(?:明後日|明日|今日|本日|今夜|今晩|夕方|正午|来月|今月|月末|月初|年末|年始|朝|昼|夜|晩|今|後|前|頃|中|一番)+")
 _KANJI = r"[一-龥々ヶ]"

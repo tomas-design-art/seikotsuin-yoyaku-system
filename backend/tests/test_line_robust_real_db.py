@@ -888,8 +888,7 @@ async def test_a_reply_that_never_reaches_the_patient_is_recorded_and_told_once(
     assert booked == [f"{day:%m-%d} 15:00"]
     assert box.delivered(uid)[before:] == []
     assert (records[-1].status, records[-1].attempts) == ("done", 1)
-    assert len(told) == 1 and str(patient_id) in told[0], told
-    assert "記録 太郎" not in told[0] and uid not in told[0]
+    assert len(told) == 1 and "記録 太郎様" in told[0] and uid not in told[0], told  # 画面の通知は、だれのことか分かるように
     assert len(box.to_admin()) == 1
     assert uid not in _joined(box.to_admin()) and "記録" not in _joined(box.to_admin())
 

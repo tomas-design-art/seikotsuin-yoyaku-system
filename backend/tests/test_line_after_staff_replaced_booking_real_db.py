@@ -394,7 +394,8 @@ async def _conversations(flow: str, how: str) -> dict[str, tuple]:
             for said, read in ((text, parse), ("はい", YES), ("はい", YES)):
                 sent = _joined(await box.say(uid, said, read))
                 alive = await _alive(sessions, patient_id)
-                assert sent, f"返事が無い: {flow} {text} → {said}"
+                # 何もたずねていないときの「はい」にだけ、返事をしない（原則4・A37）
+                assert sent or (flow, text) == (_IDLE, "はい"), f"返事が無い: {flow} {text} → {said}"
                 assert DONE not in sent or alive == [], f"予約が残っているのに取り消したと言った: {flow} {text} {sent} {alive}"
                 assert alive or DONE in _joined(box.delivered(uid)), f"言わずに取り消した: {flow} {text} {sent}"
                 steps.append((said, sent, (await _state(sessions, uid))["mode"], alive))

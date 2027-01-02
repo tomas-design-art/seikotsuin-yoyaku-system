@@ -212,13 +212,14 @@ async def test_a_created_and_a_cancelled_reservation_are_both_recorded(recording
 
 @pytest.mark.asyncio
 async def test_a_patient_who_is_not_on_autopilot_leaves_no_record(recording, monkeypatch):
+    """自動予約の人でなく、自動では受けない1通（遅れる連絡など。スタッフが手で返す）は、文面を残さない。"""
     async with isolated_sessions() as sessions:
         recording(sessions)
         seed = await _seed(sessions, autopilot=False)
         monkeypatch.setattr(line, "_handle_text_message", AsyncMock())
 
         async with sessions() as db:
-            await line._dispatch_line_event(_text_event(seed["uid"], "予約したい"), db)
+            await line._dispatch_line_event(_text_event(seed["uid"], "すみません、10分遅れます"), db)
             await db.commit()
 
         assert await _logs(sessions, seed["uid"]) == []

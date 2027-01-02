@@ -6,7 +6,8 @@
     下書き・確認・候補・待ちの種類はそのまま残し、分からない返事の回数に数えない（原則6・Q28・Q34）
   - スタンプ：確認（はい／いいえ）を待っているときは同じ確認を1回だけ出し直し、続いたら返信せずに待つ（Q34・原則4）。
     それ以外（候補・質問・入力待ち・何も進んでいないとき）は返信しない（Q28・Q29）
-  - 自動予約の対象でない人には何もしない（A8）
+  - 自動予約の対象でない人の画像には何もしない（A8）。スタンプからは本人確認を始める（A15・test_line_hello_entry_real_db.py）。
+    入口を合言葉だけに戻したときは、どちらにも何もしない
 Claude Code が決めたこと：
   - ボタンのある確認・候補の最中は、一言のあとに同じ質問をボタンごと付け直す（患者さんが何か送った時点で
     LINE の画面からボタンが消えるため）。ボタンの無い質問の最中は一言だけ
@@ -304,7 +305,8 @@ async def test_a_picture_after_the_conversation_expired_does_not_bring_the_old_q
 
 
 @pytest.mark.asyncio
-async def test_a_picture_after_the_identity_check_expired_leaves_the_next_text_to_start_over():
+async def test_a_picture_after_the_identity_check_expired_is_left_to_the_staff():
+    """前の日に本人確認をやめた人の画像には何もしない（A8）。次に氏名と電話番号が届けば、はじめからやり直す（A14）。"""
     async with clinic() as (sessions, _ids):
         uid = f"U-{uuid4().hex}"
         await say(sessions, uid, line.AUTOPILOT_SETUP_KEYWORD)
@@ -312,8 +314,8 @@ async def test_a_picture_after_the_identity_check_expired_leaves_the_next_text_t
         out = await _receive(sessions, [_event(uid, "image")])
         told, _ = await say(sessions, uid, "見本 花子 090-0000-0000")
 
-    assert len(_all(out)) == 1 and PLEASE_WRITE in _text(_all(out)), out
-    assert "最初からやり直します" in _text(told), told
+    assert _all(out) == [], out
+    assert "ご本人の確認をはじめから" in _text(told), told
 
 
 @pytest.mark.asyncio
@@ -488,9 +490,10 @@ async def test_a_sticker_after_the_conversation_expired_gets_no_reply_and_the_ne
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ROUTES + ["all"])
-@pytest.mark.parametrize("kind", ["image", "sticker"])
-async def test_someone_not_on_autopilot_gets_nothing(kind, route, monkeypatch):
+@pytest.mark.parametrize("kind, open_to_all", [("image", True), ("image", False), ("sticker", False)])
+async def test_someone_not_on_autopilot_gets_nothing(kind, open_to_all, route, monkeypatch):
     async with clinic() as (sessions, _ids):
+        monkeypatch.setattr(line.settings, "line_autopilot_open_to_all", open_to_all)
         monkeypatch.setattr(autopilot_log, "ENABLED", True)
         monkeypatch.setattr(autopilot_log, "session_factory", lambda: sessions)
         stranger, linked = f"U-{uuid4().hex}", f"U-{uuid4().hex}"

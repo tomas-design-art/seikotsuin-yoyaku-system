@@ -25,6 +25,8 @@ class Patient(Base):
     line_autopilot_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
     # スタッフが自動の返事を止めた日時（空＝止めていない・正解 A12）。enabled は「登録が済んで有効」の印なので分けて持つ
     line_autopilot_stopped_at = Column(DateTime(timezone=True), nullable=True)
+    # 予約の前の日の LINE リマインドを送るか。要らないと言われた患者さんは、スタッフが画面で外す（正解 N4）
+    line_reminder_enabled = Column(Boolean, nullable=False, default=True, server_default="true")
     notes = Column(Text, nullable=True)
     default_menu_id = Column(Integer, ForeignKey("menus.id", ondelete="SET NULL"), nullable=True)
     default_duration = Column(Integer, nullable=True)  # minutes

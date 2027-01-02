@@ -184,12 +184,28 @@ Render の Environment に以下を設定:
 
 | 値 | Webhook の処理経路 | AI 自動返信の対象 |
 |---|---|---|
-| `legacy` | 全員を従来の同期経路で処理 | `line_autopilot_enabled=true` の患者だけ |
-| `autopilot` | 上記対象患者だけ PostgreSQL inbox、他は従来経路 | 上記対象患者だけ |
-| `all` | 全員を PostgreSQL inbox で処理 | 上記対象患者だけ |
+| `legacy` | 全員を従来の同期経路で処理 | 本人確認が済んだ患者（`line_autopilot_enabled=true`）と、本人確認の途中・始まりの1通 |
+| `autopilot` | 本人確認が済んだ患者だけ PostgreSQL inbox、他は従来経路 | 同上 |
+| `all` | 全員を PostgreSQL inbox で処理 | 同上 |
 
 初回本番反映では `LINE_INBOX_ROLLOUT=autopilot` を設定し、既存の検証対象者だけを新経路へ通す。
 `LINE_AUTOPILOT_ENABLED=true` と `--workers 1` も維持する。`all` は全員をAI対応にする設定ではない。
+
+LINE 自動予約の対象と止め方は、次の環境変数で決まる（どれも Environment で変えて再起動すると効く）。
+
+| 環境変数 | 既定 | `false` にすると |
+|---|---|---|
+| `LINE_AUTOPILOT_ENABLED` | `false`（本番は `true`） | 自動の返事と、前の日のリマインドを全員分止める |
+| `LINE_AUTOPILOT_OPEN_TO_ALL` | `true` | 新しい人の入口だけを合言葉に戻す。本人確認が済んだ患者への自動の返事は続く |
+| `LINE_REMINDER_ENABLED` | `true` | 前の日のリマインドだけを全員分止める |
+
+1人だけ止めるときは、予約ボードの患者の画面を使う（［自動の返事を止める］・リマインドのチェック）。
+
+表の変更（`backend/alembic/versions`）を含む版を反映したあとは、Render で前のデプロイに戻しても起動できない（前の版が、
+DB に記録された新しい番号を知らず、起動時の `alembic upgrade head` が止まる）。まず上の環境変数で止める。コードを戻すときは、
+足した migration のファイルを残したまま、ほかの変更だけを取り消した版を反映する。
+
+LINE 自動予約の会話の記録（`line_autopilot_logs`。患者の文が入る）は、`LINE_AUTOPILOT_LOG_RETENTION_DAYS`（既定 90）日を過ぎたら毎日 4:10 に消す。`0` なら消さない。
 
 デプロイ後は次のログとDB状態を確認する。
 

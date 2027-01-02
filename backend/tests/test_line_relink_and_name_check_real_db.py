@@ -54,8 +54,8 @@ async def _links(sessions) -> list[tuple]:
 
 
 async def _talk(sessions, uid: str, *lines: str) -> str:
-    """本人確認の最初の質問から、続けて言う。最後の返事を返す。"""
-    await _set_state(sessions, uid, NAME_PHONE, {})
+    """合言葉で本人確認を始めて、続けて言う。最後の返事を返す。"""
+    await say(sessions, uid, line.AUTOPILOT_SETUP_KEYWORD, OTHER)
     sent = []
     for words in lines:
         sent, _ = await say(sessions, uid, words, OTHER)
@@ -267,11 +267,15 @@ async def test_a_stopped_patient_does_not_get_a_second_row_that_answers(way, unl
             await press(sessions, patient_id, "line-unlink")
         reply = await _talk(sessions, second, *WAYS_TO_NEW[way])
         links = await _links(sessions)
-        later, _ = await say(sessions, second, "明日の10時に予約したいです", {"intent": "new"})
+        thanks, _ = await say(sessions, second, "ありがとうございました", {"intent": "greeting"})
+        later, parsed = await say(sessions, second, "明日の10時に予約したいです", {"intent": "new"})
+        links_later = await _links(sessions)
 
     assert links == [(patient_id, None, False) if unlinked else (patient_id, first, True)], reply
     assert CALL_US in reply
-    assert later == [], "つながっていない人には何もしない（A8）"
+    assert thanks == [], "お名前と電話番号を聞いたばかりの人のお礼には、何もしない（A15）"
+    assert "お名前" in later[0]["text"] and not parsed, "予約の話なら、もう一度はじめから本人確認をする（A14）"
+    assert links_later == links
 
 
 @pytest.mark.asyncio

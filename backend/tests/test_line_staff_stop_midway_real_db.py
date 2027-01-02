@@ -158,5 +158,7 @@ async def test_unlinking_while_a_message_is_handled_waits_and_leaves_nothing_beh
         statuses = {row.id: row.status for row in await _rows(sessions, Reservation)}
 
     assert world.sent and shown["line_linked"] is False
-    assert mode is None and late.calls == []
+    assert mode is None and late.parsed == 0
+    # 外したあとの「はい」は、つながっていない人の1通として受ける（A15）。前の患者さんの確認への返事とは読まない
+    assert "自動受付です" in late.text and "電話番号" in late.text, late.text
     assert statuses == {own: "CONFIRMED"}

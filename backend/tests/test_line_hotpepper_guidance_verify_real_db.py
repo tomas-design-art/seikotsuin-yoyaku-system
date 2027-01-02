@@ -617,7 +617,7 @@ async def test_a_date_right_after_the_cancel_guidance_is_a_new_booking():
 ])
 @pytest.mark.parametrize("words", ["わかりました", "了解です、ありがとうございます", "承知しました。ありがとうございます！"])
 async def test_understanding_the_guidance_does_not_start_a_new_booking(first_words, parse, words):
-    """案内に「わかりました」と答えた人へ、新しい予約の希望日時を聞かない。"""
+    """案内に「わかりました」と答えた人へ、新しい予約の希望日時を聞かない（返信しなくてもよい＝正誤表 A03）。"""
     async with clinic() as (sessions, ids):
         await _setup(sessions)
         uid, patient_id = await _patient(sessions)
@@ -626,7 +626,7 @@ async def test_understanding_the_guidance_does_not_start_a_new_booking(first_wor
         sent = await send(sessions, uid, words, OTHER)
         assert (await _state(sessions, uid))["mode"] == "idle"
     text = _text(sent)
-    assert text and "ご希望" not in text and GUIDE not in text, text
+    assert "ご希望" not in text and GUIDE not in text, text
 
 
 # ─── 2件まとめての取消で、1件が確認のあいだに終わっていた（B1・Q35） ───
